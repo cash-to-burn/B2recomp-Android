@@ -8,6 +8,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <windows.h>
+#ifdef __linux__
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 #include "runtime.h"
 #include "hostrt.h"
 #include "image_layout.h"
@@ -134,19 +139,68 @@ typedef struct { uint64_t tag, start, req, magic; } AllocHdr;
 #define SA_FLN 34                                        /* ... to 40 (a block of up to 2 TB) */
 #define SA_SL 16                                         /* second level: 16 classes per power of two */
 #define SA_BINS (SA_FLN * SA_SL)
-typedef struct { uint64_t self, base, size, used, peak; FreeBlk *bin[SA_BINS]; uint64_t map[(SA_BINS + 63) / 64]; SRWLOCK lock; } SaHeap;
+typedef struct {
+    uint64_t self, base, size, used, peak;
+    FreeBlk *bin[SA_BINS];
+    uint64_t map[(SA_BINS + 63) / 64];
+#ifdef __linux__
+    int lock;
+#else
+    SRWLOCK lock;
+#endif
+} SaHeap;
 static SaHeap g_sa[256];
 static int g_sa_count;
 static SRWLOCK g_sa_table = SRWLOCK_INIT;
+static volatile uint32_t g_sa_ver = 1;
+typedef struct { uint64_t self; SaHeap *h; uint32_t ver; } SaCacheSlot;
+static _Thread_local SaCacheSlot t_sa_cache[8];
 
-static uint64_t up(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); }
-static int sa_fls(uint64_t v) { int r = 63; while (r && !(v >> r)) r--; return r; }
-static int sa_bin_of(uint64_t size) {                    /* the class a free block of this size is kept in */
+static inline void sa_lock_init(SaHeap *h) {
+#ifdef __linux__
+    h->lock = 0;
+#else
+    InitializeSRWLock(&h->lock);
+#endif
+}
+static inline void sa_lock(SaHeap *h) {
+#ifdef __linux__
+    int exp = 0;
+    if (__builtin_expect(__atomic_compare_exchange_n(&h->lock, &exp, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 1)) return;
+    for (int sp = 0; sp < 32; sp++) {
+        YieldProcessor();
+        exp = 0;
+        if (__atomic_compare_exchange_n(&h->lock, &exp, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+    }
+    while (__atomic_exchange_n(&h->lock, 2, __ATOMIC_ACQUIRE) != 0)
+        syscall(SYS_futex, &h->lock, FUTEX_WAIT_PRIVATE, 2, NULL, NULL, 0);
+#else
+    AcquireSRWLockExclusive(&h->lock);
+#endif
+}
+static inline void sa_unlock(SaHeap *h) {
+#ifdef __linux__
+    if (__builtin_expect(__atomic_exchange_n(&h->lock, 0, __ATOMIC_RELEASE) == 2, 0))
+        syscall(SYS_futex, &h->lock, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
+#else
+    ReleaseSRWLockExclusive(&h->lock);
+#endif
+}
+
+static inline uint64_t up(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); }
+static inline int sa_fls(uint64_t v) {
+#if defined(__GNUC__) || defined(__clang__)
+    return v ? 63 - __builtin_clzll(v) : 0;
+#else
+    int r = 63; while (r && !(v >> r)) r--; return r;
+#endif
+}
+static inline int sa_bin_of(uint64_t size) {             /* the class a free block of this size is kept in */
     int fl = sa_fls(size), sl = (int)((size >> (fl - 4)) & (SA_SL - 1));
     int b = (fl - SA_FL0) * SA_SL + sl;
     return b < 0 ? 0 : b >= SA_BINS ? SA_BINS - 1 : b;
 }
-static int sa_bin_search(uint64_t size) {                /* the first class whose every block holds this size */
+static inline int sa_bin_search(uint64_t size) {         /* the first class whose every block holds this size */
     int fl = sa_fls(size);
     size += (1ull << (fl - 4)) - 1;
     return sa_bin_of(size);
@@ -174,25 +228,43 @@ static void sa_push(SaHeap *h, uint64_t start, uint64_t size) {
 static FreeBlk *sa_first_from(SaHeap *h, int b) {        /* the first block of the first non-empty class >= b */
     for (int w = b >> 6; w < (SA_BINS + 63) / 64; w++) {
         uint64_t m = h->map[w] & (w == (b >> 6) ? ~0ull << (b & 63) : ~0ull);
-        if (m) { int i = 0; while (!(m >> i & 1)) i++; return h->bin[w * 64 + i]; }
+        if (m) {
+#if defined(__GNUC__) || defined(__clang__)
+            int i = __builtin_ctzll(m);
+#else
+            int i = 0; while (!(m >> i & 1)) i++;
+#endif
+            return h->bin[w * 64 + i];
+        }
     }
     return NULL;
 }
-static SaHeap *sa_find(uint64_t self) {
+static __attribute__((noinline)) SaHeap *sa_find_slow(uint64_t self, SaCacheSlot *slot, uint32_t ver) {
     SaHeap *h = NULL;
     AcquireSRWLockShared(&g_sa_table);
     for (int i = 0; i < g_sa_count; i++) if (g_sa[i].self == self) { h = &g_sa[i]; break; }
     ReleaseSRWLockShared(&g_sa_table);
+    if (h) { slot->self = self; slot->h = h; slot->ver = ver; }
     return h;
+}
+static inline SaHeap *sa_find(uint64_t self) {
+#if defined(__GNUC__) || defined(__clang__)
+    uint32_t ver = __atomic_load_n(&g_sa_ver, __ATOMIC_ACQUIRE);
+#else
+    uint32_t ver = g_sa_ver;
+#endif
+    SaCacheSlot *slot = &t_sa_cache[(unsigned)((self >> 5) ^ (self >> 13)) & 7u];
+    if (__builtin_expect(slot->ver == ver && slot->self == self, 1)) return slot->h;
+    return sa_find_slow(self, slot, ver);
 }
 static SaHeap *sa_need(Ctx *c, uint64_t self, const char *op) {
     SaHeap *h = sa_find(self);
-    if (!h) { char m[128]; snprintf(m, sizeof m, "nn::mem::StandardAllocator::%s on an allocator that was never initialised", op); guest_trap(m, c->x[30] - 4); }
+    if (__builtin_expect(!h, 0)) { char m[128]; snprintf(m, sizeof m, "nn::mem::StandardAllocator::%s on an allocator that was never initialised", op); guest_trap(m, c->x[30] - 4); }
     return h;
 }
 static void sa_setup(SaHeap *h, uint64_t self, uint64_t base, uint64_t size) {
     memset(h, 0, sizeof *h);
-    InitializeSRWLock(&h->lock);
+    sa_lock_init(h);
     h->self = self; h->base = base; h->size = size;
     sa_push(h, base, size);
 }
@@ -208,6 +280,11 @@ static void sa_init(Ctx *c, uint64_t self, uint64_t buf, uint64_t size) {
         h = &g_sa[g_sa_count++];
     }
     sa_setup(h, self, base, end - base);
+#if defined(__GNUC__) || defined(__clang__)
+    __atomic_add_fetch(&g_sa_ver, 1, __ATOMIC_RELEASE);
+#else
+    g_sa_ver++;
+#endif
     ReleaseSRWLockExclusive(&g_sa_table);
 }
 static uint64_t sa_alloc_locked(SaHeap *h, uint64_t size, uint64_t align) {
@@ -236,9 +313,9 @@ static uint64_t sa_alloc_locked(SaHeap *h, uint64_t size, uint64_t align) {
     return user;
 }
 static uint64_t sa_alloc(SaHeap *h, uint64_t size, uint64_t align) {
-    AcquireSRWLockExclusive(&h->lock);
+    sa_lock(h);
     uint64_t p = sa_alloc_locked(h, size, align);
-    ReleaseSRWLockExclusive(&h->lock);
+    sa_unlock(h);
     return p;
 }
 static int sa_hdr_ok(SaHeap *h, uint64_t p) {
@@ -270,9 +347,9 @@ static void sa_free_locked(SaHeap *h, AllocHdr *hd) {
     sa_push(h, start, size);
 }
 static void sa_free(Ctx *c, SaHeap *h, uint64_t p) {
-    AcquireSRWLockExclusive(&h->lock);
+    sa_lock(h);
     sa_free_locked(h, sa_hdr(c, h, p, "Free"));
-    ReleaseSRWLockExclusive(&h->lock);
+    sa_unlock(h);
 }
 static uint64_t sa_largest_free(SaHeap *h) {
     for (int b = SA_BINS - 1; b >= 0; b--) {
@@ -344,14 +421,16 @@ static void sa_selftest(void) {
 /* RECOMPS_SA_LOG=<file>: every Initialize / Allocate / Free / Finalize with allocator, pointer, size, alignment, caller. */
 static FILE *g_sa_log;
 static SRWLOCK g_sa_log_lock = SRWLOCK_INIT;
-static void sa_log(const char *op, uint64_t self, uint64_t p, uint64_t size, uint64_t align, uint64_t caller) {
-    static int state;                                    /* 0 unknown, 1 on, 2 off */
-    if (state == 2) return;
+static int g_sa_log_state;                               /* 0 unknown, 1 on, 2 off */
+static __attribute__((noinline)) void sa_log_slow(const char *op, uint64_t self, uint64_t p, uint64_t size, uint64_t align, uint64_t caller) {
     AcquireSRWLockExclusive(&g_sa_log_lock);
-    if (!state) { const char *e = getenv("RECOMPS_SA_LOG"); g_sa_log = e && e[0] ? fopen(e, "w") : NULL; state = g_sa_log ? 1 : 2; }
+    if (!g_sa_log_state) { const char *e = getenv("RECOMPS_SA_LOG"); g_sa_log = e && e[0] ? fopen(e, "w") : NULL; g_sa_log_state = g_sa_log ? 1 : 2; }
     if (g_sa_log) fprintf(g_sa_log, "%s\t%llx\t%llx\t%llx\t%llx\t%llx\t%lu\n", op, (unsigned long long)self, (unsigned long long)p,
                           (unsigned long long)size, (unsigned long long)align, (unsigned long long)caller, GetCurrentThreadId());
     ReleaseSRWLockExclusive(&g_sa_log_lock);
+}
+static inline void sa_log(const char *op, uint64_t self, uint64_t p, uint64_t size, uint64_t align, uint64_t caller) {
+    if (__builtin_expect(g_sa_log_state != 2, 0)) sa_log_slow(op, self, p, size, align, caller);
 }
 
 static void sa_Initialize(Ctx *c) { sa_log("init", A0, A1, A2, 0, c->x[30]); sa_init(c, A0, A1, A2); }   /* (this, buf, size[, bool]) */
@@ -361,6 +440,11 @@ static void sa_Finalize(Ctx *c) {
     sa_log("fini", A0, 0, 0, 0, c->x[30]);
     AcquireSRWLockExclusive(&g_sa_table);
     for (int i = 0; i < g_sa_count; i++) if (g_sa[i].self == A0) { g_sa[i].self = 0; break; }
+#if defined(__GNUC__) || defined(__clang__)
+    __atomic_add_fetch(&g_sa_ver, 1, __ATOMIC_RELEASE);
+#else
+    g_sa_ver++;
+#endif
     ReleaseSRWLockExclusive(&g_sa_table);
 }
 static void sa_Allocate(Ctx *c) { uint64_t p = sa_alloc(sa_need(c, A0, "Allocate"), A1, 16); sa_log("alloc", A0, p, A1, 16, c->x[30]); RET(p); }
@@ -371,18 +455,18 @@ static void sa_Reallocate(Ctx *c) {                      /* (this, void *p, size
     uint64_t p = A1, size = A2;
     if (!p) { RET(sa_alloc(h, size, 16)); return; }
     if (!size) { sa_free(c, h, p); RET(0); return; }
-    AcquireSRWLockShared(&h->lock); uint64_t old = sa_hdr(c, h, p, "Reallocate")->req; ReleaseSRWLockShared(&h->lock);
+    sa_lock(h); uint64_t old = sa_hdr(c, h, p, "Reallocate")->req; sa_unlock(h);
     uint64_t q = sa_alloc(h, size, 16);
     if (q) { memcpy((void *)(uintptr_t)q, (void *)(uintptr_t)p, (size_t)(old < size ? old : size)); sa_free(c, h, p); }
     RET(q);
 }
-static void sa_GetSizeOf(Ctx *c) { SaHeap *h = sa_need(c, A0, "GetSizeOf"); AcquireSRWLockShared(&h->lock); RET(sa_hdr(c, h, A1, "GetSizeOf")->req); ReleaseSRWLockShared(&h->lock); }
+static void sa_GetSizeOf(Ctx *c) { SaHeap *h = sa_need(c, A0, "GetSizeOf"); sa_lock(h); RET(sa_hdr(c, h, A1, "GetSizeOf")->req); sa_unlock(h); }
 static void sa_GetTotalFreeSize(Ctx *c) { SaHeap *h = sa_need(c, A0, "GetTotalFreeSize"); RET(h->size - h->used); }
 static void sa_GetAllocatableSize(Ctx *c) {             /* the largest single request that would succeed now */
     SaHeap *h = sa_need(c, A0, "GetAllocatableSize");
-    AcquireSRWLockShared(&h->lock);
+    sa_lock(h);
     uint64_t best = sa_largest_free(h);
-    ReleaseSRWLockShared(&h->lock);
+    sa_unlock(h);
     RET(best > SA_HDR + SA_TAIL ? best - SA_HDR - SA_TAIL : 0);
 }
 static void sa_Dump(Ctx *c) {

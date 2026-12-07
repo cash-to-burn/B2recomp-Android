@@ -469,8 +469,10 @@ static void reassign_all(void) {                  /* [players] changed in the fi
         say("nn::pad: \"%s\" -> player %d\n", g_dev[i].name, g_dev[i].slot + 1);
     }
 }
+static void touch_apply(void);
 static void poll_devices(void) {                  /* lock held */
     int n = 0;
+    touch_apply();                                /* Android: the on-screen controls' latest state into their virtual pad */
     SDL_UpdateJoysticks();
 #ifdef _WIN32
     SDL_FlushEvents(SDL_EVENT_FIRST, SDL_EVENT_LAST);
@@ -508,6 +510,61 @@ static void check_config(int force) {             /* lock held */
     if (memcmp(before, g_cfg.pguid, sizeof before) || memcmp(bn, g_cfg.pnone, sizeof bn)) reassign_all();
 }
 
+#ifdef __ANDROID__
+/* Android: the on-screen touch controls (android/java/.../TouchControlsView.java) are an SDL virtual gamepad. The Java view
+ * sends its whole state (buttons as a mask of SDL_GamepadButton bits, sticks -1..1, triggers 0..1) through JNI; the pad is
+ * attached at nnpad_init and read like any other pad (player 1 when no physical pad was connected before it). */
+#include <jni.h>
+static SDL_Joystick *g_touch_js;
+static volatile LONG g_touch_btn;
+static volatile float g_touch_ax[6];
+static volatile LONG g_touch_dirty;
+static void touch_apply(void) {                   /* lock held */
+    if (!g_touch_js || !InterlockedExchange(&g_touch_dirty, 0)) return;
+    LONG m = g_touch_btn;
+    for (int i = 0; i < SDL_GAMEPAD_BUTTON_COUNT && i < 31; i++) SDL_SetJoystickVirtualButton(g_touch_js, i, (m >> i) & 1);
+    for (int i = 0; i < 6; i++) {
+        float v = g_touch_ax[i];
+        if (i >= 4) {
+            /* Virtual triggers: resting raw position is -32768 (v=0), full press is 32767 (v=1) */
+            Sint16 raw = v <= 0.0f ? -32768 : v >= 1.0f ? 32767 : (Sint16)(-32768 + (int)(v * 65535.0f));
+            SDL_SetJoystickVirtualAxis(g_touch_js, i, raw);
+        } else {
+            v = v < -1.0f ? -1.0f : v > 1.0f ? 1.0f : v;
+            SDL_SetJoystickVirtualAxis(g_touch_js, i, (Sint16)(v * 32767.0f));
+        }
+    }
+}
+static void touch_attach(void) {                  /* lock held, after SDL_Init */
+    SDL_VirtualJoystickDesc d;
+    SDL_INIT_INTERFACE(&d);
+    d.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+    d.vendor_id = 0x1209; d.product_id = 0xB2B2;
+    d.naxes = SDL_GAMEPAD_AXIS_COUNT; d.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+    d.name = "B2recomp Touch Controls";
+    SDL_JoystickID id = SDL_AttachVirtualJoystick(&d);
+    if (!id) { printf("nn::pad: touch controls: SDL_AttachVirtualJoystick failed: %s\n", SDL_GetError()); return; }
+    g_touch_js = SDL_OpenJoystick(id);
+    for (int i = 0; i < SDL_GAMEPAD_AXIS_COUNT; i++) {
+        SDL_SetJoystickVirtualAxis(g_touch_js, i, (i == 4 || i == 5) ? -32768 : 0);
+    }
+    InterlockedExchange(&g_touch_dirty, 1);
+    touch_apply();
+    printf("nn::pad: touch controls attached as a virtual gamepad (id %u)\n", (unsigned)id);
+}
+JNIEXPORT void JNICALL Java_org_b2recomp_app_TouchControlsView_nativeSetPad(JNIEnv *env, jclass cls, jint buttons, jfloat lx, jfloat ly, jfloat rx, jfloat ry, jfloat lt, jfloat rt) {
+    (void)env; (void)cls;
+    g_touch_ax[SDL_GAMEPAD_AXIS_LEFTX] = lx; g_touch_ax[SDL_GAMEPAD_AXIS_LEFTY] = ly;
+    g_touch_ax[SDL_GAMEPAD_AXIS_RIGHTX] = rx; g_touch_ax[SDL_GAMEPAD_AXIS_RIGHTY] = ry;
+    g_touch_ax[SDL_GAMEPAD_AXIS_LEFT_TRIGGER] = lt; g_touch_ax[SDL_GAMEPAD_AXIS_RIGHT_TRIGGER] = rt;
+    InterlockedExchange(&g_touch_btn, buttons);
+    InterlockedExchange(&g_touch_dirty, 1);
+}
+#else
+static void touch_apply(void) {}
+static void touch_attach(void) {}
+#endif
+
 int nnpad_init(void) {
     lock();
     if (g_inited) { unlock(); return g_sdl_ok; }
@@ -520,6 +577,7 @@ int nnpad_init(void) {
     if (!SDL_Init(SDL_INIT_GAMEPAD | SDL_INIT_JOYSTICK | SDL_INIT_EVENTS)) { printf("nn::pad: SDL_Init failed: %s\n", SDL_GetError()); unlock(); return 0; }
     SDL_SetJoystickEventsEnabled(false); SDL_SetGamepadEventsEnabled(false);       /* state is read directly; events would only fill a queue */
     g_sdl_ok = 1;
+    touch_attach();
     poll_devices();
     say("nn::pad: SDL %d.%d.%d ready (no video); %s\n", SDL_GetVersion() / 1000000, SDL_GetVersion() / 1000 % 1000, SDL_GetVersion() % 1000, g_cfg.path);
     unlock();

@@ -49,7 +49,8 @@ EXT = toolchain.OBJEXT                                   # .obj; .o for linux
 # clang 9 runs only the always-inliner at -O1: without this every rd64 / wr64 / cond / adds32 of runtime.h, neon.h and
 # rt_ext.h stays a call there (finding 91). Harmless at -O2, which inlines them anyway.
 FORCE_INLINE = '-Dinline=inline __attribute__((always_inline))'
-FLAGS = ['-ffp-contract=off', '-w', '-fno-strict-aliasing', '-mcx16', FORCE_INLINE, '-I', INC, '-I', GEN]
+ARCH_FLAGS = [] if getattr(toolchain, 'ANDROID', False) else ['-mcx16']
+FLAGS = ['-ffp-contract=off', '-w', '-fno-strict-aliasing'] + ARCH_FLAGS + [FORCE_INLINE, '-I', INC, '-I', GEN]
 OPT = '-O2'
 OPTNONE = toolchain.OPTNONE
 TIME_LIMIT = 900                                         # -O2: the largest file takes ~300 s with 16 jobs
@@ -72,7 +73,7 @@ def config_hash(names):
     h = hashlib.sha256()
     st = os.stat(CLANG)
     h.update(json.dumps([RULES, CLANG, st.st_size, st.st_mtime_ns, OPT, FLAGS, OPTNONE, toolchain.NAME] +
-                        ([CC, toolchain.EXTRA, toolchain.LIFTED_EXTRA] if toolchain.LINUX else [])).encode())   # Windows stamps stay valid
+                        ([CC, toolchain.EXTRA, toolchain.LIFTED_EXTRA] if (toolchain.LINUX or getattr(toolchain, 'ANDROID', False)) else [])).encode())   # Windows stamps stay valid
     todo, seen = set(), {}
     for n in names:                                      # the lifted files' own includes are in their first lines
         with open(os.path.join(GEN, n), encoding='latin-1') as f:
@@ -197,11 +198,11 @@ def link():
     with open(rsp, 'w') as f:
         f.writelines('"%s"\n' % o.replace('\\', '/') for o in objs)
     dll = os.path.join(ROOT, 'build', 'main_test.dll' if toolchain.NAME == toolchain.DEFAULT else 'main_test_%s.dll' % toolchain.NAME)
-    if toolchain.LINUX:
+    if toolchain.LINUX or getattr(toolchain, 'ANDROID', False):
         dll = os.path.join(toolchain.OUT, 'main_test.so')
     stubs = os.path.join(ROOT, 'scripts', 'rt_stubs.c')
     t = time.time()
-    r = subprocess.run(CC + ['-shared', '-O1', '-w', '-mcx16'] + toolchain.EXTRA + ['-I', INC, '-I', GEN, stubs, '@' + rsp, '-o', dll],
+    r = subprocess.run(CC + ['-shared', '-O1', '-w'] + ARCH_FLAGS + toolchain.EXTRA + ['-I', INC, '-I', GEN, stubs, '@' + rsp, '-o', dll],
                        capture_output=True, text=True)
     print('link: exit %d in %.0fs' % (r.returncode, time.time() - t))
     print((r.stdout + r.stderr)[-6000:])

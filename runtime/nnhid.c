@@ -694,19 +694,54 @@ static void hid_ControllerColor1(Ctx *c) {                  /* (NpadControllerCo
     RET(0);
 }
 static void hid_ControllerColor2(Ctx *c) { RET(HID_COLOR_NO_CONTROLLER); }   /* (left, right, id): Joy-Con colours; no Joy-Con is ever attached */
+static volatile int g_ts_active, g_ts_x, g_ts_y, g_ts_just_pressed;
+#ifdef __ANDROID__
+#include <jni.h>
+JNIEXPORT void JNICALL Java_org_b2recomp_app_TouchControlsView_nativeSetTouchScreen(
+        JNIEnv *env, jclass cls, jint active, jint x, jint y) {
+    (void)env; (void)cls;
+    if (active) {
+        if (x < 0) x = 0; else if (x > 1279) x = 1279;
+        if (y < 0) y = 0; else if (y > 719) y = 719;
+        g_ts_x = (int)x;
+        g_ts_y = (int)y;
+        if (!g_ts_active) g_ts_just_pressed = 1;
+        g_ts_active = 1;
+    } else {
+        g_ts_active = 0;
+        g_ts_just_pressed = 0;
+    }
+}
+#endif
+static void hid_write_touch_state(uint64_t dst) {
+    if (g_ts_active) {
+        uint32_t attr = g_ts_just_pressed ? 1u : 0u;
+        g_ts_just_pressed = 0;
+        wr32(dst + 8, 1);                      /* count = 1 */
+        wr64(dst + 0x10, 0);                   /* deltaTime */
+        wr32(dst + 0x18, attr);                /* attributes (bit 0 = Start) */
+        wr32(dst + 0x1c, 0);                   /* fingerId */
+        wr32(dst + 0x20, (uint32_t)g_ts_x);    /* x (0..1279) */
+        wr32(dst + 0x24, (uint32_t)g_ts_y);    /* y (0..719) */
+        wr32(dst + 0x28, 16);                  /* diameterX */
+        wr32(dst + 0x2c, 16);                  /* diameterY */
+        wr32(dst + 0x30, 0);                   /* rotationAngle */
+    }
+}
 static void hid_InitializeTouchScreen(Ctx *c) { (void)c; g_touch_ready = 1; }
-static void hid_GetTouchScreenState(Ctx *c) {               /* docked console: the screen is in the dock, no touch can arrive */
+static void hid_GetTouchScreenState(Ctx *c) {
     memset((void *)(uintptr_t)A0, 0, 0x290);
     wr64(A0, (uint64_t)InterlockedIncrement64(&g_sampling));
+    hid_write_touch_state(A0);
 }
 /* [Recomps#1] SDK 3.6.0 forms our game uses.
  * GetTouchScreenStates<1>(TouchScreenState<1> *states, int count) -> int written. [sdk 0x20b4dc]: 0x38-byte states
- * (+0 sampling number, +8 touch count clamped to 1, +0x10 one 0x28-byte TouchState), newest first. Docked: no touch, so one
- * state with count 0 (the hid service keeps sampling the touch screen even when nothing touches it). */
+ * (+0 sampling number, +8 touch count clamped to 1, +0x10 one 0x28-byte TouchState), newest first. */
 static void hid_GetTouchScreenStates1(Ctx *c) {
     if ((int)A1 <= 0) { RET(0); return; }
     memset((void *)(uintptr_t)A0, 0, 0x38);
     wr64(A0, (uint64_t)InterlockedIncrement64(&g_sampling));
+    hid_write_touch_state(A0);
     RET(1);
 }
 /* InitializeKeyboard() / GetKeyboardState(KeyboardState *). [sdk 0x202060]: the state is 0x30 bytes copied from the shared

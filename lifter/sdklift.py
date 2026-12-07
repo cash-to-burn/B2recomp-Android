@@ -23,7 +23,7 @@ import recomp as R                                   # [Recomps#1] our lifter co
 
 SDK = os.path.join(HERE, '..', 'targets', 'exefs', 'sdk.elf')          # [Recomps#1]
 GEN = os.path.join(HERE, '..', 'runtime', 'gen')                        # [Recomps#1] outputs and imports_all.txt
-SDK_BASE = 0x7500000000
+SDK_BASE = 0x7120000000
 d = open(SDK, 'rb').read()
 FILE_OFF = 0x1000
 dyn = {}

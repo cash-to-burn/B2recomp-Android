@@ -8,6 +8,16 @@
 #include <stdarg.h>
 #include <malloc.h>
 #include <windows.h>
+#ifdef __ANDROID__
+#include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <linux/futex.h>
+#include <limits.h>
+#include <unistd.h>
+#include <time.h>
+#include <sched.h>
+#endif
 #include "runtime.h"
 #include "hostrt.h"
 /* L1 round 3, TEST ONLY: guest sync calls during the SSBU_L1_TRACE window (display.c) */
@@ -27,6 +37,7 @@ typedef struct Obj {
     struct Obj *next;
     CRITICAL_SECTION cs;
     CONDITION_VARIABLE cv;
+    int waiters;                             /* threads currently sleeping on cv under cs */
     int signaled, autoclear;                 /* events */
     int count, max;                          /* semaphores */
     uint64_t *buf, cap, len, head;           /* message queues */
@@ -55,15 +66,20 @@ static SRWLOCK g_table_lock = SRWLOCK_INIT;
  * took ONE process-wide lock exclusively. Records are never removed and a record's key and next pointer never change
  * once it is in the table, so a look-up can walk the bucket without the lock; only a miss takes the lock (and looks
  * again under it). SSBU_OBJ_LOCKFREE=0: the lock at every look-up, as before. */
-#define OBJ_LOCKFREE_DEFAULT 0
+#define OBJ_LOCKFREE_DEFAULT 1
 static int g_obj_lf = -1;
-static Obj *obj(uint64_t key) {
-    unsigned h = (unsigned)((key >> 3) * 2654435761u) & (BUCKETS - 1);
+typedef struct { uint64_t key; Obj *o; } ObjCacheSlot;
+static _Thread_local ObjCacheSlot t_obj_cache[8];
+static __attribute__((noinline)) Obj *obj_slow(uint64_t key, unsigned h, ObjCacheSlot *slot) {
     if (g_obj_lf < 0) { const char *e = getenv("SSBU_OBJ_LOCKFREE"); g_obj_lf = e && e[0] ? atoi(e) != 0 : OBJ_LOCKFREE_DEFAULT; }
     if (g_obj_lf) {
+#if defined(__GNUC__) || defined(__clang__)
+        Obj *f = __atomic_load_n(&g_table[h], __ATOMIC_ACQUIRE);
+#else
         Obj *f = *(Obj *volatile *)&g_table[h];
+#endif
         while (f && f->key != key) f = f->next;
-        if (f) return f;
+        if (f) { slot->key = key; slot->o = f; return f; }
     }
     AcquireSRWLockExclusive(&g_table_lock);
     Obj *o = g_table[h];
@@ -77,7 +93,16 @@ static Obj *obj(uint64_t key) {
         InterlockedExchangePointer((void *volatile *)&g_table[h], o);      /* published complete */
     }
     ReleaseSRWLockExclusive(&g_table_lock);
+    slot->key = key; slot->o = o;
     return o;
+}
+static inline Obj *obj(uint64_t key) {
+    /* Obj records are never removed or moved once inserted, so a small per-thread L1 cache
+     * eliminates 512 KB g_table L2 misses on hot lock/unlock pairs and sync primitives. */
+    ObjCacheSlot *slot = &t_obj_cache[(unsigned)(key >> 4) & 7u];
+    if (__builtin_expect(slot->o != NULL && slot->key == key, 1)) return slot->o;
+    unsigned h = (unsigned)((key >> 3) * 2654435761u) & (BUCKETS - 1);
+    return obj_slow(key, h, slot);
 }
 /* Forget an object so a new one created at the same address starts clean. */
 static void obj_reset(uint64_t key) {
@@ -95,6 +120,35 @@ static DWORD ns_to_ms(int64_t ns) { return ns <= 0 ? 0 : (DWORD)((ns + 999999) /
  * milliseconds on a 1 ms (or 15.6 ms) grid, so the wait runs on a high-resolution waitable timer (100 ns units,
  * Windows 10 1803 and later); Sleep() is only the fallback. A zero or negative span yields, as on the console. */
 static void sleep_ns(int64_t ns) {
+#ifdef __ANDROID__
+    /* On Android/Linux, nanosleep uses hrtimer without Windows' 0.5 ms waitable-timer floor.
+     * Bayonetta 2's job system joins workers via tight `while (pending > 0) SleepThread(1 ns)` loops;
+     * spinning with sched_yield() on big cores burns 100% CPU, starves B2_Render, and triggers thermal
+     * throttling. Use a brief yield streak for instant handoffs, then back off to 25-50 us sleeps,
+     * resetting the streak once 40 us elapses between calls so separate job barriers stay responsive. */
+    static _Thread_local int64_t t_last_spin_ns;
+    static _Thread_local int t_spin_streak;
+    if (ns >= 50000) {
+        t_spin_streak = 0;
+        struct timespec req = { (time_t)(ns / 1000000000LL), (long)(ns % 1000000000LL) };
+        nanosleep(&req, NULL);
+        return;
+    }
+    struct timespec now_ts;
+    clock_gettime(CLOCK_MONOTONIC, &now_ts);
+    int64_t now_ns = (int64_t)now_ts.tv_sec * 1000000000LL + now_ts.tv_nsec;
+    if (now_ns - t_last_spin_ns < 40000LL) t_spin_streak++;
+    else t_spin_streak = 0;
+    if (t_spin_streak < 4) {
+        sched_yield();
+    } else {
+        struct timespec req = { 0, t_spin_streak < 12 ? 25000L : 50000L };
+        nanosleep(&req, NULL);
+    }
+    clock_gettime(CLOCK_MONOTONIC, &now_ts);
+    t_last_spin_ns = (int64_t)now_ts.tv_sec * 1000000000LL + now_ts.tv_nsec;
+    return;
+#else
     static _Thread_local HANDLE timer;
     static _Thread_local int no_timer;
     LARGE_INTEGER due;
@@ -143,6 +197,7 @@ static void sleep_ns(int64_t ns) {
         }
         if (ms > asked + 2.0 && InterlockedIncrement(&nl) <= 600) { printf("sleep_log: frame %lld, thread %lu: asked %.3f ms, slept %.3f ms (%s)\n", nvn_front_frame_next(), GetCurrentThreadId(), asked, ms, timer ? "high-resolution timer" : "Sleep"); fflush(stdout); }
     }
+#endif
 }
 
 /* nn::os thread priorities run from 0 (highest) to 31 (lowest), 16 is the default; the application's main thread
@@ -252,10 +307,28 @@ const char *guest_thread_name_of(DWORD tid) {
     return NULL;
 }
 
+#ifdef __ANDROID__
+static int is_cri_video_thread(const char *name) {
+    return name && (!strcmp(name, "CriManaDecodeThread") || !strcmp(name, "CRI MPV Worker"));
+}
+#endif
 static DWORD WINAPI thread_main(LPVOID arg) {
     Obj *o = arg;
     t_thread = o->key;
+#ifdef __ANDROID__
+    {
+        const char *tn = o->name ? (const char *)(uintptr_t)o->name : "B2_Worker";
+        prctl(PR_SET_NAME, tn, 0, 0, 0);
+        prctl(PR_SET_TIMERSLACK, 10000, 0, 0, 0);
+        if (!strcmp(tn, "MainDraw")) setpriority(PRIO_PROCESS, 0, -4);
+    }
+#endif
     { void display_perf_thread(void); display_perf_thread(); }      /* track V session 14: the game's threads on the performance cores of a hybrid CPU (display.c; SSBU_PCORES=0 off) */
+#ifdef __ANDROID__
+    if (o->name && is_cri_video_thread((const char *)(uintptr_t)o->name)) {
+        void display_video_decode_thread(int); display_video_decode_thread(0);
+    }
+#endif
     Ctx *c = new_ctx(o->stack + o->stack_size);
     wr64(c->tpidr + 0x1f8, o->key);                   /* Horizon thread-local region: the ThreadType pointer lives at +0x1f8 */
     LONG slot = InterlockedIncrement(&g_threads_n) - 1;
@@ -348,6 +421,16 @@ static void os_SetThreadName(Ctx *c) {               /* the guest string may be 
     char *copy = _strdup((const char *)(uintptr_t)A1);
     obj(A0)->name = (uint64_t)(uintptr_t)copy;
     wr64(A0 + 0x1a8, (uint64_t)(uintptr_t)copy);   /* [Recomps#1] the name pointer GetThreadNamePointer reads [sdk 0x89174] */
+#ifdef __ANDROID__
+    if (copy && (t_thread ? A0 == t_thread : (!A0 || A0 == (uint64_t)(uintptr_t)g_main_thread))) {
+        prctl(PR_SET_NAME, copy, 0, 0, 0);
+        if (!strcmp(copy, "MainDraw")) setpriority(PRIO_PROCESS, 0, -4);
+        else if (is_cri_video_thread(copy)) { void display_video_decode_thread(int); display_video_decode_thread(0); }
+    } else if (is_cri_video_thread(copy)) {
+        Obj *o = obj(A0);
+        if (o->thread) { void display_video_decode_thread(int); display_video_decode_thread((int)GetThreadId(o->thread)); }
+    }
+#endif
 }
 /* [Recomps#1] R2: GetThreadNamePointer(const ThreadType *). [sdk 0x89174] returns the name pointer the ThreadType
  * keeps at +0x1a8; this runtime keeps thread state in its side table, so the copy SetThreadName made is returned.
@@ -371,12 +454,37 @@ static void os_ChangeThreadPriority(Ctx *c) {
     int old = o->priority;
     oslog("  change priority of %s: %d -> %d (called from %llx)\n", A0 == (uint64_t)(uintptr_t)g_main_thread ? "the main thread" : o->name ? (const char *)(uintptr_t)o->name : "?", old, (int)A1, (unsigned long long)c->x[30]);
     o->priority = (int)A1;
+#ifdef __ANDROID__
+    if (o->name && is_cri_video_thread((const char *)(uintptr_t)o->name)) {
+        int tid = o->thread ? (int)GetThreadId(o->thread) : (A0 == t_thread ? 0 : -1);
+        if (tid >= 0) { void display_video_decode_thread(int); display_video_decode_thread(tid); }
+        RET((int64_t)old);
+        return;
+    }
+#endif
     if (o->thread) SetThreadPriority(o->thread, host_priority(o->priority));
     else if (A0 == (uint64_t)(uintptr_t)g_main_thread || A0 == t_thread) SetThreadPriority(GetCurrentThread(), host_priority(o->priority));
     RET((int64_t)old);
 }
 static void os_GetThreadId(Ctx *c) { Obj *o = obj(A0); RET(o->thread ? GetThreadId(o->thread) : GetCurrentThreadId()); }
-static void os_YieldThread(Ctx *c) { (void)c; SwitchToThread(); }
+static void os_YieldThread(Ctx *c) {
+    (void)c;
+#ifdef __ANDROID__
+    static _Thread_local int64_t t_last_y_ns;
+    static _Thread_local int t_y_streak;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    int64_t now = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+    if (now - t_last_y_ns < 40000LL) t_y_streak++;
+    else t_y_streak = 0;
+    if (t_y_streak < 8) sched_yield();
+    else { struct timespec req = { 0, 50000L }; nanosleep(&req, NULL); }
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    t_last_y_ns = (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+#else
+    SwitchToThread();
+#endif
+}
 /* SSBU_MOVIE_LOG: the movie player's pre-roll loop [game 0x71036f27b4] sleeps 10 ms up to 125 times until its video
  * renderer holds more than 1 frame (+0xb0) and its audio renderer has filled more than 8 / 16 buffers (+0x110). */
 static void movie_preroll_diag(Ctx *c) {
@@ -464,7 +572,7 @@ static void mtx_init(Ctx *c) { (void)obj(A0); }
 unsigned long nvn_front_present_tid(void);                 /* nvn_gl.c */
 static int g_mstat = -1;
 static volatile LONG64 g_ms_calls[2], g_ms_look[2], g_ms_enter[2], g_ms_cont[2], g_ms_cont_tk[2];
-static void mtx_lock_stat(Ctx *c) {
+static __attribute__((noinline)) void mtx_lock_stat(Ctx *c) {
     LARGE_INTEGER t0, t1, t2;
     int k = GetCurrentThreadId() == nvn_front_present_tid() ? 0 : 1, cont;
     QueryPerformanceCounter(&t0);
@@ -493,8 +601,10 @@ static void mtx_lock_stat(Ctx *c) {
     }
 }
 static void mtx_lock(Ctx *c) {
-    if (g_mstat < 0) g_mstat = getenv("SSBU_MUTEXSTAT") != NULL;
-    if (g_mstat) { mtx_lock_stat(c); return; }
+    if (__builtin_expect(g_mstat != 0, 0)) {
+        if (g_mstat < 0) g_mstat = getenv("SSBU_MUTEXSTAT") != NULL;
+        if (g_mstat) { mtx_lock_stat(c); return; }
+    }
     EnterCriticalSection(&obj(A0)->cs);
 }
 static void mtx_unlock(Ctx *c) { LeaveCriticalSection(&obj(A0)->cs); }
@@ -513,7 +623,7 @@ static void ev_signal(Ctx *c) {
     Obj *o = obj(A0);
     EnterCriticalSection(&o->cs);
     o->signaled = 1;
-    WakeAllConditionVariable(&o->cv);
+    if (o->waiters) WakeAllConditionVariable(&o->cv);
     LeaveCriticalSection(&o->cs);
 }
 /* Host-side access to guest events (used for the display's vsync event). */
@@ -522,15 +632,19 @@ void os_signal_event(uint64_t key) {
     Obj *o = obj(key);
     EnterCriticalSection(&o->cs);
     o->signaled = 1;
-    WakeAllConditionVariable(&o->cv);
+    if (o->waiters) WakeAllConditionVariable(&o->cv);
     LeaveCriticalSection(&o->cs);
 }
 static void ev_clear(Ctx *c) { Obj *o = obj(A0); EnterCriticalSection(&o->cs); o->signaled = 0; LeaveCriticalSection(&o->cs); }
 static int ev_wait_ms(Obj *o, DWORD ms) {
     int ok = 1;
     EnterCriticalSection(&o->cs);
-    while (!o->signaled) {
-        if (!SleepConditionVariableCS(&o->cv, &o->cs, ms)) { ok = o->signaled; break; }
+    if (!o->signaled) {
+        o->waiters++;
+        while (!o->signaled) {
+            if (!SleepConditionVariableCS(&o->cv, &o->cs, ms)) { ok = o->signaled; break; }
+        }
+        o->waiters--;
     }
     if (ok && o->autoclear) o->signaled = 0;
     LeaveCriticalSection(&o->cs);
@@ -557,12 +671,76 @@ static void std_cv_timedwait(Ctx *c) {                /* deadline: system_clock 
 }
 
 /* ---------------------------------------------------------------- semaphores */
-static void sem_init(Ctx *c) { obj_reset(A0); Obj *o = obj(A0); o->count = (int)A1; o->max = (int)A2; }
+static void sem_init(Ctx *c) {
+    obj_reset(A0);
+    Obj *o = obj(A0);
+#ifdef __ANDROID__
+    o->max = (int)A2;
+    __atomic_store_n(&o->waiters, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&o->count, (int)A1, __ATOMIC_RELEASE);
+#else
+    o->count = (int)A1; o->max = (int)A2;
+#endif
+}
+#ifdef __ANDROID__
+static inline void sem_release_add(Obj *o, int add) {
+    if (add <= 0) return;
+    int cur = __atomic_load_n(&o->count, __ATOMIC_RELAXED);
+    int added = 0;
+    for (;;) {
+        int nxt = cur + add;
+        if (nxt > o->max) nxt = o->max;
+        added = nxt - cur;
+        if (added <= 0) break;
+        if (__atomic_compare_exchange_n(&o->count, &cur, nxt, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) break;
+    }
+    if (added > 0) {
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&o->waiters, __ATOMIC_SEQ_CST) > 0)
+            syscall(SYS_futex, &o->count, FUTEX_WAKE_PRIVATE, added == 1 ? 1 : INT_MAX, NULL, NULL, 0);
+    }
+}
+static void sem_acquire(Ctx *c) {
+    L1O("semaphore acquire", A0);
+    Obj *o = obj(A0);
+    for (;;) {
+        int cur = __atomic_load_n(&o->count, __ATOMIC_RELAXED);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&o->count, &cur, cur - 1, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+        }
+        for (int sp = 0; sp < 24; sp++) {
+            YieldProcessor();
+            cur = __atomic_load_n(&o->count, __ATOMIC_RELAXED);
+            if (cur > 0) break;
+        }
+        if (cur > 0) continue;
+        __atomic_fetch_add(&o->waiters, 1, __ATOMIC_SEQ_CST);
+        cur = __atomic_load_n(&o->count, __ATOMIC_SEQ_CST);
+        if (cur <= 0) syscall(SYS_futex, &o->count, FUTEX_WAIT_PRIVATE, cur, NULL, NULL, 0);
+        __atomic_fetch_sub(&o->waiters, 1, __ATOMIC_RELAXED);
+    }
+}
+static void sem_release(Ctx *c) {
+    L1O("semaphore RELEASE", A0);
+    sem_release_add(obj(A0), 1);
+}
+/* [Recomps#1] ReleaseSemaphore(SemaphoreType *, int count): our game's form (the R2 boot deadlocked on it: the job system
+ * [game 0x7100dae148] releases n at once while the main thread waits in AcquireSemaphore [0x7100dae18c]). Same rule as
+ * above, n times; every waiter is woken because several may now proceed. */
+static void sem_release_n(Ctx *c) {
+    L1O("semaphore RELEASE n", A0);
+    sem_release_add(obj(A0), (int)A1);
+}
+#else
 static void sem_acquire(Ctx *c) {
     L1O("semaphore acquire", A0);
     Obj *o = obj(A0);
     EnterCriticalSection(&o->cs);
-    while (o->count <= 0) SleepConditionVariableCS(&o->cv, &o->cs, INFINITE);
+    if (o->count <= 0) {
+        o->waiters++;
+        while (o->count <= 0) SleepConditionVariableCS(&o->cv, &o->cs, INFINITE);
+        o->waiters--;
+    }
     o->count--;
     LeaveCriticalSection(&o->cs);
 }
@@ -571,7 +749,7 @@ static void sem_release(Ctx *c) {
     Obj *o = obj(A0);
     EnterCriticalSection(&o->cs);
     if (o->count < o->max) o->count++;               /* nn::os semaphores saturate at their maximum */
-    WakeConditionVariable(&o->cv);
+    if (o->waiters) WakeConditionVariable(&o->cv);
     LeaveCriticalSection(&o->cs);
 }
 /* [Recomps#1] ReleaseSemaphore(SemaphoreType *, int count): our game's form (the R2 boot deadlocked on it: the job system
@@ -583,9 +761,10 @@ static void sem_release_n(Ctx *c) {
     int n = (int)A1;
     EnterCriticalSection(&o->cs);
     while (n-- > 0 && o->count < o->max) o->count++;
-    WakeAllConditionVariable(&o->cv);
+    if (o->waiters) WakeAllConditionVariable(&o->cv);
     LeaveCriticalSection(&o->cs);
 }
+#endif
 
 /* ---------------------------------------------------------------- message queues (of 64-bit values) */
 static void mq_init(Ctx *c) {                         /* (queue, buffer, count): host-side storage is used */
@@ -598,14 +777,18 @@ static void mq_init(Ctx *c) {                         /* (queue, buffer, count):
 static int mq_put(Obj *o, uint64_t v, int front, DWORD ms) {
     int ok = 1;
     EnterCriticalSection(&o->cs);
-    while (o->len == o->cap) {
-        if (!SleepConditionVariableCS(&o->cv, &o->cs, ms)) { ok = o->len < o->cap; break; }
+    if (o->len == o->cap) {
+        o->waiters++;
+        while (o->len == o->cap) {
+            if (!SleepConditionVariableCS(&o->cv, &o->cs, ms)) { ok = o->len < o->cap; break; }
+        }
+        o->waiters--;
     }
     if (ok) {
         if (front) { o->head = (o->head + o->cap - 1) % o->cap; o->buf[o->head] = v; }
         else o->buf[(o->head + o->len) % o->cap] = v;
         o->len++;
-        WakeAllConditionVariable(&o->cv);
+        if (o->waiters) WakeAllConditionVariable(&o->cv);
     }
     LeaveCriticalSection(&o->cs);
     return ok;
@@ -613,14 +796,18 @@ static int mq_put(Obj *o, uint64_t v, int front, DWORD ms) {
 static int mq_get(Obj *o, uint64_t out, DWORD ms) {
     int ok = 1;
     EnterCriticalSection(&o->cs);
-    while (o->len == 0) {
-        if (!SleepConditionVariableCS(&o->cv, &o->cs, ms)) { ok = o->len > 0; break; }
+    if (o->len == 0) {
+        o->waiters++;
+        while (o->len == 0) {
+            if (!SleepConditionVariableCS(&o->cv, &o->cs, ms)) { ok = o->len > 0; break; }
+        }
+        o->waiters--;
     }
     if (ok) {
         wr64(out, o->buf[o->head]);
         o->head = (o->head + 1) % o->cap;
         o->len--;
-        WakeAllConditionVariable(&o->cv);
+        if (o->waiters) WakeAllConditionVariable(&o->cv);
     }
     LeaveCriticalSection(&o->cs);
     return ok;

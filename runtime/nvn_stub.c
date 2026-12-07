@@ -100,6 +100,16 @@ void print_devinfo_summary(FILE *out) {
 typedef struct NvnObj { uint64_t key, memory, size, pool, offset, flags; struct NvnObj *next; } NvnObj;
 static NvnObj *g_objs[4096];
 static SRWLOCK g_objs_lock = SRWLOCK_INIT;
+static volatile uint32_t g_nobj_ver = 1;
+typedef struct { uint64_t key, memory, size; uint32_t ver; } NobjValSlot;
+static _Thread_local NobjValSlot t_nobj_val[32];
+static inline void nobj_ver_bump(void) {
+#if defined(__GNUC__) || defined(__clang__)
+    __atomic_add_fetch(&g_nobj_ver, 1, __ATOMIC_RELEASE);
+#else
+    g_nobj_ver++;
+#endif
+}
 static NvnObj *nobj(uint64_t key) {
     unsigned h = (unsigned)((key >> 3) * 2654435761u) & 4095;
     AcquireSRWLockExclusive(&g_objs_lock);
@@ -109,18 +119,40 @@ static NvnObj *nobj(uint64_t key) {
     ReleaseSRWLockExclusive(&g_objs_lock);
     return o;
 }
+static __attribute__((noinline)) void nobj_val_miss(uint64_t key, NobjValSlot *slot, uint32_t ver) {
+    unsigned h = (unsigned)((key >> 3) * 2654435761u) & 4095;
+    uint64_t mem = 0, sz = 0;
+    AcquireSRWLockShared(&g_objs_lock);
+    NvnObj *o = g_objs[h];
+    while (o && o->key != key) o = o->next;
+    if (o) { mem = o->memory; sz = o->size; }
+    ReleaseSRWLockShared(&g_objs_lock);
+    slot->key = key; slot->memory = mem; slot->size = sz; slot->ver = o ? ver : 0;
+}
+static inline const NobjValSlot *nobj_val(uint64_t key) {
+#if defined(__GNUC__) || defined(__clang__)
+    uint32_t ver = __atomic_load_n(&g_nobj_ver, __ATOMIC_ACQUIRE);
+#else
+    uint32_t ver = g_nobj_ver;
+#endif
+    NobjValSlot *slot = &t_nobj_val[(unsigned)((key >> 4) * 2654435761u) >> 27];
+    if (__builtin_expect(slot->ver == ver && slot->key == key, 1)) return slot;
+    nobj_val_miss(key, slot, ver);
+    return slot;
+}
 static void nobj_drop(uint64_t key) {                                   /* the object is finalized: forget what it referred to */
     unsigned h = (unsigned)((key >> 3) * 2654435761u) & 4095;
     AcquireSRWLockExclusive(&g_objs_lock);
     for (NvnObj **pp = &g_objs[h]; *pp; pp = &(*pp)->next)
         if ((*pp)->key == key) { NvnObj *o = *pp; *pp = o->next; free(o); break; }
+    nobj_ver_bump();
     ReleaseSRWLockExclusive(&g_objs_lock);
 }
 void nvn_label_set(uint64_t obj, const char *text);                    /* nvn_gl.c */
 void nvn_label_drop(uint64_t obj);
 void nvn_gl_memory_written(uint64_t addr, uint64_t size);
 static uint64_t g_device;
-static void builder_defaults(Ctx *c) { NvnObj *b = nobj(A0); b->memory = b->size = b->pool = b->offset = b->flags = 0; }      /* nvnMemoryPoolBuilderSetDefaults / nvnBufferBuilderSetDefaults */
+static void builder_defaults(Ctx *c) { NvnObj *b = nobj(A0); b->memory = b->size = b->pool = b->offset = b->flags = 0; nobj_ver_bump(); }      /* nvnMemoryPoolBuilderSetDefaults / nvnBufferBuilderSetDefaults */
 static void builder_set_device(Ctx *c) { if (A1) g_device = A1; }      /* (builder, device): there is one device */
 static void builder_get_device(Ctx *c) { RET(g_device); }
 static void pool_builder_get_memory(Ctx *c) { RET(nobj(A0)->memory); }
@@ -130,7 +162,7 @@ static void pool_finalize(Ctx *c) { nvn_label_drop(A0); nobj_drop(A0); }
 static void obj_set_label(Ctx *c) { nvn_label_set(A0, A1 ? (const char *)(uintptr_t)A1 : ""); }
 /* FlushMappedRange(object, offset, size): the CPU wrote this range and the GPU must see it. Pool memory is ordinary host memory here,
  * so what has to be told is the backend, which keeps copies of textures. */
-static void obj_flush_range(Ctx *c) { NvnObj *o = nobj(A0); if (o->memory) nvn_gl_memory_written(o->memory + A1, A2); }
+static void obj_flush_range(Ctx *c) { uint64_t mem = nobj_val(A0)->memory; if (mem) nvn_gl_memory_written(mem + A1, A2); }
 static void buffer_builder_get_pool(Ctx *c) { RET(nobj(A0)->pool); }
 static void buffer_builder_get_offset(Ctx *c) { RET(nobj(A0)->offset); }
 static void buffer_builder_get_size(Ctx *c) { RET(nobj(A0)->size); }
@@ -138,10 +170,10 @@ static void buffer_get_pool(Ctx *c) { RET(nobj(A0)->pool); }
 static void buffer_get_offset(Ctx *c) { RET(nobj(A0)->offset); }
 static void buffer_finalize(Ctx *c) { nvn_label_drop(A0); nobj_drop(A0); }
 static void obj_debug_id(Ctx *c) { RET(A0); }
-static void pool_builder_storage(Ctx *c) { log_call(c); NvnObj *b = nobj(A0); b->memory = A1; b->size = A2; }   /* (builder, memory, size) */
+static void pool_builder_storage(Ctx *c) { log_call(c); NvnObj *b = nobj(A0); b->memory = A1; b->size = A2; nobj_ver_bump(); }   /* (builder, memory, size) */
 static void pool_builder_flags(Ctx *c) { nobj(A0)->flags = A1; }                                               /* (builder, flags) */
 void nvn_front_pool_made(uint64_t memory, uint64_t size);      /* nvn_gl.c: V1 session 6, a pool laid over the code section of a shader container announces the container */
-static void pool_initialize(Ctx *c) { log_call(c); NvnObj *p = nobj(A0), *b = nobj(A1); p->memory = b->memory; p->size = b->size; p->flags = b->flags; nvn_front_pool_made((uint64_t)p->memory, (uint64_t)p->size); RET(1); }
+static void pool_initialize(Ctx *c) { log_call(c); NvnObj *p = nobj(A0), *b = nobj(A1); p->memory = b->memory; p->size = b->size; p->flags = b->flags; nobj_ver_bump(); nvn_front_pool_made((uint64_t)p->memory, (uint64_t)p->size); RET(1); }
 static void pool_flags(Ctx *c) { RET(nobj(A0)->flags); }
 /* nvnMemoryPoolMapVirtual(pool, numRequests, const NVNmappingRequest *requests) [sdk 0x41ec70]: takes the NVN lock and calls the
  * pool's method +0x60. Which class a pool is, is decided at nvnMemoryPoolInitialize by flag bit 9 (0x200, "virtual")
@@ -164,23 +196,25 @@ int nvn_pool_range(uint64_t pool, uint64_t *mem, uint64_t *size) {
     *mem = p->memory; *size = p->size;
     return p->memory != 0;
 }
-static void pool_map(Ctx *c) { log_call(c); RET(nobj(A0)->memory); }
-static void pool_size(Ctx *c) { log_call(c); RET(nobj(A0)->size); }
+static void pool_map(Ctx *c) { static int lg; if (__builtin_expect(lg < 3, 0)) { lg++; log_call(c); } RET(nobj_val(A0)->memory); }
+static void pool_size(Ctx *c) { static int lg; if (__builtin_expect(lg < 3, 0)) { lg++; log_call(c); } RET(nobj_val(A0)->size); }
 static void buffer_builder_storage(Ctx *c) {                         /* (builder, pool, offset, size) */
     log_call(c);
     NvnObj *b = nobj(A0);
     b->pool = A1; b->offset = A2; b->size = c->x[3];
+    nobj_ver_bump();
 }
 static void buffer_initialize(Ctx *c) {                              /* (buffer, builder) */
     log_call(c);
     NvnObj *buf = nobj(A0), *b = nobj(A1);
     buf->memory = nobj(b->pool)->memory + b->offset;
     buf->size = b->size; buf->pool = b->pool; buf->offset = b->offset;
+    nobj_ver_bump();
     RET(1);
 }
-static void buffer_map(Ctx *c) { log_call(c); RET(nobj(A0)->memory); }
-static void buffer_address(Ctx *c) { log_call(c); RET(nobj(A0)->memory); }   /* GPU address: the same value for now */
-static void buffer_size(Ctx *c) { log_call(c); RET(nobj(A0)->size); }
+static void buffer_map(Ctx *c) { static int lg; if (__builtin_expect(lg < 3, 0)) { lg++; log_call(c); } RET(nobj_val(A0)->memory); }
+static void buffer_address(Ctx *c) { static int lg; if (__builtin_expect(lg < 3, 0)) { lg++; log_call(c); } RET(nobj_val(A0)->memory); }   /* GPU address: the same value for now */
+static void buffer_size(Ctx *c) { static int lg; if (__builtin_expect(lg < 3, 0)) { lg++; log_call(c); } RET(nobj_val(A0)->size); }
 
 ImportFn nvn_gl_pick(const char *name);     /* nvn_gl.c: the OpenGL backend */
 static ImportFn pick(const char *name);

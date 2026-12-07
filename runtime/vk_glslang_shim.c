@@ -47,9 +47,15 @@ __declspec(dllexport) int ssbu_glsl_to_spirv(int stage, const char *src, uint32_
     in.stage = stage == 0 ? GLSLANG_STAGE_VERTEX : stage == 1 ? GLSLANG_STAGE_FRAGMENT : stage == 5 ? GLSLANG_STAGE_COMPUTE : GLSLANG_STAGE_COUNT;
     if (in.stage == GLSLANG_STAGE_COUNT) { if (log) snprintf(log, log_size, "stage %d is not vertex (0), fragment (1) or compute (5)", stage); return 0; }
     in.client = GLSLANG_CLIENT_VULKAN;
+#ifdef __ANDROID__
+    in.client_version = GLSLANG_TARGET_VULKAN_1_1;
+    in.target_language = GLSLANG_TARGET_SPV;
+    in.target_language_version = GLSLANG_TARGET_SPV_1_3;
+#else
     in.client_version = GLSLANG_TARGET_VULKAN_1_3;
     in.target_language = GLSLANG_TARGET_SPV;
     in.target_language_version = GLSLANG_TARGET_SPV_1_6;
+#endif
     in.code = src;
     in.default_version = 460;
     in.default_profile = GLSLANG_NO_PROFILE;

@@ -1120,6 +1120,343 @@ int tex_decode_rgba32f(int nf, const void *src, int w, int h, float *dst) {
     return 0;
 }
 
+/* ================================================================ BC1 / BC3 -> ASTC 4x4 transcoder
+ * Direct block-to-block transcode to hardware ASTC 4x4 (16 bytes/block = 4x smaller than RGBA8)
+ * for GPUs with hardware ASTC_LDR but no BCn (e.g., Mali-G76). Verified against astc_block(). */
+typedef struct { uint8_t m, t, u; } AstcQEntry;
+static uint8_t g_astc_trit_enc[243];
+static AstcQEntry g_astc_q48[256], g_astc_q192[256];
+static volatile int g_astc_enc_ready;
+
+static void astc_enc_init(void) {
+    if (g_astc_enc_ready) return;
+    uint8_t seen[243];
+    memset(seen, 0, sizeof seen);
+    for (int T = 0; T < 256; T++) {
+        int C, t[5];
+        if (((T >> 2) & 7) == 7) { C = (((T >> 5) & 7) << 2) | (T & 3); t[4] = t[3] = 2; }
+        else {
+            C = T & 0x1F;
+            if (((T >> 5) & 3) == 3) { t[4] = 2; t[3] = (T >> 7) & 1; }
+            else { t[4] = (T >> 7) & 1; t[3] = (T >> 5) & 3; }
+        }
+        if ((C & 3) == 3) { t[2] = 2; t[1] = (C >> 4) & 1; t[0] = (((C >> 3) & 1) << 1) | (((C >> 2) & 1) & ~((C >> 3) & 1)); }
+        else if (((C >> 2) & 3) == 3) { t[2] = 2; t[1] = 2; t[0] = C & 3; }
+        else { t[2] = (C >> 4) & 1; t[1] = (C >> 2) & 3; t[0] = (((C >> 1) & 1) << 1) | ((C & 1) & ~((C >> 1) & 1)); }
+        int idx = t[0] + 3 * (t[1] + 3 * (t[2] + 3 * (t[3] + 3 * t[4])));
+        if (!seen[idx]) { seen[idx] = 1; g_astc_trit_enc[idx] = (uint8_t)T; }
+    }
+    AstcEnc e48 = {4, 1, 0}, e192 = {6, 1, 0};
+    for (int v = 0; v < 256; v++) {
+        int best = 999; AstcQEntry qe = {0, 0, 0};
+        for (int t = 0; t < 3; t++) for (int m = 0; m < 16; m++) {
+            int u = astc_unquant_color(e48, m, t);
+            int d = u > v ? u - v : v - u;
+            if (d < best) { best = d; qe.m = (uint8_t)m; qe.t = (uint8_t)t; qe.u = (uint8_t)u; }
+        }
+        g_astc_q48[v] = qe;
+        best = 999;
+        for (int t = 0; t < 3; t++) for (int m = 0; m < 64; m++) {
+            int u = astc_unquant_color(e192, m, t);
+            int d = u > v ? u - v : v - u;
+            if (d < best) { best = d; qe.m = (uint8_t)m; qe.t = (uint8_t)t; qe.u = (uint8_t)u; }
+        }
+        g_astc_q192[v] = qe;
+    }
+    g_astc_enc_ready = 1;
+}
+
+static inline uint32_t astc_bitrev32(uint32_t v) {
+#if defined(__clang__) && __has_builtin(__builtin_bitreverse32)
+    return __builtin_bitreverse32(v);
+#else
+    v = ((v >> 1) & 0x55555555u) | ((v & 0x55555555u) << 1);
+    v = ((v >> 2) & 0x33333333u) | ((v & 0x33333333u) << 2);
+    v = ((v >> 4) & 0x0F0F0F0Fu) | ((v & 0x0F0F0F0Fu) << 4);
+    v = ((v >> 8) & 0x00FF00FFu) | ((v & 0x00FF00FFu) << 8);
+    return (v >> 16) | (v << 16);
+#endif
+}
+static inline uint64_t astc_bitrev64(uint64_t v) {
+#if defined(__clang__) && __has_builtin(__builtin_bitreverse64)
+    return __builtin_bitreverse64(v);
+#else
+    return ((uint64_t)astc_bitrev32((uint32_t)v) << 32) | astc_bitrev32((uint32_t)(v >> 32));
+#endif
+}
+static inline void astc_put_bits(uint64_t *lo, uint64_t *hi, int *pos, uint32_t val, int nb) {
+    if (!nb) return;
+    int p = *pos;
+    uint64_t v = (uint64_t)(val & ((1u << nb) - 1u));
+    if (p < 64) {
+        *lo |= v << p;
+        if (p + nb > 64) *hi |= v >> (64 - p);
+    } else {
+        *hi |= v << (p - 64);
+    }
+    *pos = p + nb;
+}
+static inline void astc_put_trit_seq(uint64_t *lo, uint64_t *hi, int *pos, int bits, int n, const uint8_t *m, const uint8_t *t) {
+    for (int i = 0; i < n; i += 5) {
+        int cnt = n - i < 5 ? n - i : 5;
+        int t0 = t[i], t1 = cnt > 1 ? t[i + 1] : 0, t2 = cnt > 2 ? t[i + 2] : 0, t3 = cnt > 3 ? t[i + 3] : 0, t4 = cnt > 4 ? t[i + 4] : 0;
+        uint32_t T = g_astc_trit_enc[t0 + 3 * (t1 + 3 * (t2 + 3 * (t3 + 3 * t4)))];
+        astc_put_bits(lo, hi, pos, m[i], bits); astc_put_bits(lo, hi, pos, T & 3u, 2);
+        if (cnt > 1) { astc_put_bits(lo, hi, pos, m[i + 1], bits); astc_put_bits(lo, hi, pos, (T >> 2) & 3u, 2); }
+        if (cnt > 2) { astc_put_bits(lo, hi, pos, m[i + 2], bits); astc_put_bits(lo, hi, pos, (T >> 4) & 1u, 1); }
+        if (cnt > 3) { astc_put_bits(lo, hi, pos, m[i + 3], bits); astc_put_bits(lo, hi, pos, (T >> 5) & 3u, 2); }
+        if (cnt > 4) { astc_put_bits(lo, hi, pos, m[i + 4], bits); astc_put_bits(lo, hi, pos, (T >> 7) & 1u, 1); }
+    }
+}
+static inline void astc_store128(uint8_t out[16], uint64_t lo, uint64_t hi) {
+    memcpy(out, &lo, 8);
+    memcpy(out + 8, &hi, 8);
+}
+static inline void astc_write_void_extent(uint8_t out[16], uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    uint64_t lo = 0xFFFFFFFFFFFFFDFCULL;
+    uint64_t hi = (uint64_t)(((uint32_t)r << 8) | r)
+                | ((uint64_t)(((uint32_t)g << 8) | g) << 16)
+                | ((uint64_t)(((uint32_t)b << 8) | b) << 32)
+                | ((uint64_t)(((uint32_t)a << 8) | a) << 48);
+    astc_store128(out, lo, hi);
+}
+static inline void astc_unpack565(uint16_t c, uint8_t *r, uint8_t *g, uint8_t *b) {
+    uint32_t rv = (c >> 11) & 31u, gv = (c >> 5) & 63u, bv = c & 31u;
+    *r = (uint8_t)((rv << 3) | (rv >> 2));
+    *g = (uint8_t)((gv << 2) | (gv >> 4));
+    *b = (uint8_t)((bv << 3) | (bv >> 2));
+}
+/* Single-plane 4x4, 2-bit weights (mode 0x042), CEM=8 (RGB Direct 8-bit, A=255). */
+static inline void astc_write_1p_w2_rgb(uint8_t out[16], uint8_t r0, uint8_t g0, uint8_t b0, uint8_t r1, uint8_t g1, uint8_t b1, uint32_t w32) {
+    if ((int)r1 + g1 + b1 < (int)r0 + g0 + b0) {
+        uint8_t tr = r0, tg = g0, tb = b0; r0 = r1; g0 = g1; b0 = b1; r1 = tr; g1 = tg; b1 = tb;
+        w32 ^= 0xFFFFFFFFu;
+    }
+    uint64_t c48 = (uint64_t)r0 | ((uint64_t)r1 << 8) | ((uint64_t)g0 << 16) | ((uint64_t)g1 << 24) | ((uint64_t)b0 << 32) | ((uint64_t)b1 << 40);
+    uint64_t lo = 0x042ULL | (8ULL << 13) | (c48 << 17);
+    uint64_t hi = (c48 >> 47) | ((uint64_t)astc_bitrev32(w32) << 32);
+    astc_store128(out, lo, hi);
+}
+/* Single-plane 4x4, 2-bit weights (mode 0x042), CEM=12 (RGBA Direct 8-bit). */
+static inline void astc_write_1p_w2_rgba(uint8_t out[16], uint8_t r0, uint8_t g0, uint8_t b0, uint8_t a0, uint8_t r1, uint8_t g1, uint8_t b1, uint8_t a1, uint32_t w32) {
+    if ((int)r1 + g1 + b1 < (int)r0 + g0 + b0) {
+        uint8_t tr = r0, tg = g0, tb = b0, ta = a0; r0 = r1; g0 = g1; b0 = b1; a0 = a1; r1 = tr; g1 = tg; b1 = tb; a1 = ta;
+        w32 ^= 0xFFFFFFFFu;
+    }
+    uint64_t c64 = (uint64_t)r0 | ((uint64_t)r1 << 8) | ((uint64_t)g0 << 16) | ((uint64_t)g1 << 24)
+                 | ((uint64_t)b0 << 32) | ((uint64_t)b1 << 40) | ((uint64_t)a0 << 48) | ((uint64_t)a1 << 56);
+    uint64_t lo = 0x042ULL | (12ULL << 13) | (c64 << 17);
+    uint64_t hi = (c64 >> 47) | ((uint64_t)astc_bitrev32(w32) << 32);
+    astc_store128(out, lo, hi);
+}
+/* Single-plane 4x4, 3-level trit weights {0, 32, 64} (mode 0x051), CEM=8 (RGB Direct 8-bit, A=255). */
+static inline void astc_write_1p_trit_rgb(uint8_t out[16], uint8_t r0, uint8_t g0, uint8_t b0, uint8_t r1, uint8_t g1, uint8_t b1, const uint8_t wt[16]) {
+    uint8_t t[16];
+    if ((int)r1 + g1 + b1 < (int)r0 + g0 + b0) {
+        uint8_t tr = r0, tg = g0, tb = b0; r0 = r1; g0 = g1; b0 = b1; r1 = tr; g1 = tg; b1 = tb;
+        for (int i = 0; i < 16; i++) t[i] = (uint8_t)(2 - wt[i]);
+    } else {
+        memcpy(t, wt, 16);
+    }
+    uint64_t c48 = (uint64_t)r0 | ((uint64_t)r1 << 8) | ((uint64_t)g0 << 16) | ((uint64_t)g1 << 24) | ((uint64_t)b0 << 32) | ((uint64_t)b1 << 40);
+    uint64_t lo = 0x051ULL | (8ULL << 13) | (c48 << 17);
+    uint64_t hi = (c48 >> 47);
+    uint64_t wlo = 0, whi = 0;
+    int wpos = 0;
+    static const uint8_t z16[16] = {0};
+    astc_put_trit_seq(&wlo, &whi, &wpos, 0, 16, z16, t);
+    hi |= astc_bitrev64(wlo);
+    astc_store128(out, lo, hi);
+}
+/* Dual-plane 4x4, 2-bit weights per plane (mode 0x442), CEM=12 (RGBA Direct 48-level), CCS=3 (Alpha on plane 2). */
+static inline void astc_write_2p_w2_rgba(uint8_t out[16], uint8_t r0, uint8_t g0, uint8_t b0, uint8_t a0, uint8_t r1, uint8_t g1, uint8_t b1, uint8_t a1, uint64_t w64) {
+    AstcQEntry qr0 = g_astc_q48[r0], qr1 = g_astc_q48[r1];
+    AstcQEntry qg0 = g_astc_q48[g0], qg1 = g_astc_q48[g1];
+    AstcQEntry qb0 = g_astc_q48[b0], qb1 = g_astc_q48[b1];
+    AstcQEntry qa0 = g_astc_q48[a0], qa1 = g_astc_q48[a1];
+    if ((int)qr1.u + qg1.u + qb1.u < (int)qr0.u + qg0.u + qb0.u) {
+        AstcQEntry tr = qr0, tg = qg0, tb = qb0;
+        qr0 = qr1; qg0 = qg1; qb0 = qb1; qr1 = tr; qg1 = tg; qb1 = tb;
+        w64 ^= 0x3333333333333333ULL; /* flip plane-0 (RGB) 2-bit weights; plane-1 (Alpha) stays untouched */
+    }
+    uint8_t m[8] = { qr0.m, qr1.m, qg0.m, qg1.m, qb0.m, qb1.m, qa0.m, qa1.m };
+    uint8_t t[8] = { qr0.t, qr1.t, qg0.t, qg1.t, qb0.t, qb1.t, qa0.t, qa1.t };
+    uint64_t lo = 0x442ULL | (12ULL << 13) | (3ULL << 62);
+    uint64_t hi = 0;
+    int pos = 17;
+    astc_put_trit_seq(&lo, &hi, &pos, 4, 8, m, t);
+    hi = astc_bitrev64(w64);
+    astc_store128(out, lo, hi);
+}
+/* Map 32-bit packed BC1 2-bit indices {0=c0, 1=c1, 2=1/3, 3=2/3} -> ASTC 2-bit weights {0, 3, 1, 2}. */
+static inline uint32_t bc1_idx_to_w2(uint32_t bits) {
+    /* For each 2-bit pair (b1 b0): 00->00, 01->11, 10->01, 11->10.
+     * Note: out_b0 = b0 ^ b1, out_b1 = b0! Pure branchless 4-op SWAR! */
+    uint32_t b0 = bits & 0x55555555u;
+    uint32_t b1 = (bits >> 1) & 0x55555555u;
+    return (b0 ^ b1) | (b0 << 1);
+}
+
+static void transcode_bc1_block_astc4x4(const uint8_t *blk, uint8_t out[16], int has_alpha) {
+    uint16_t c0 = (uint16_t)(blk[0] | (blk[1] << 8)), c1 = (uint16_t)(blk[2] | (blk[3] << 8));
+    uint32_t bits;
+    memcpy(&bits, blk + 4, 4);
+    uint8_t r0, g0, b0, r1, g1, b1;
+    astc_unpack565(c0, &r0, &g0, &b0);
+    astc_unpack565(c1, &r1, &g1, &b1);
+    if (c0 > c1) {
+        astc_write_1p_w2_rgb(out, r0, g0, b0, r1, g1, b1, bc1_idx_to_w2(bits));
+        return;
+    }
+    /* 3-color + transparent/black mode (c0 <= c1) */
+    uint32_t idx3_mask = bits & (bits >> 1) & 0x55555555u;
+    if (!idx3_mask) {
+        if (c0 == c1) { astc_write_void_extent(out, r0, g0, b0, 255); return; }
+        uint8_t wt[16];
+        static const uint8_t map3[4] = {0, 2, 1, 0};
+        for (int i = 0; i < 16; i++) wt[i] = map3[(bits >> (i * 2)) & 3u];
+        astc_write_1p_trit_rgb(out, r0, g0, b0, r1, g1, b1, wt);
+        return;
+    }
+    if (idx3_mask == 0x55555555u) {
+        astc_write_void_extent(out, 0, 0, 0, has_alpha ? 0 : 255);
+        return;
+    }
+    if (c0 == c1) {
+        /* Only one opaque color + transparent/black -> exact single-plane RGBA */
+        uint32_t w32 = 0;
+        for (int i = 0; i < 16; i++) if (((bits >> (i * 2)) & 3u) != 3u) w32 |= 3u << (i * 2);
+        astc_write_1p_w2_rgba(out, 0, 0, 0, has_alpha ? 0 : 255, r0, g0, b0, 255, w32);
+        return;
+    }
+    /* Mixed opaque colors + transparent/black */
+    if (!has_alpha) {
+        /* Opaque black pixel in RGB_DXT1: approximate with 2-endpoint dark->bright */
+        int lum0 = r0 + g0 + b0, lum1 = r1 + g1 + b1;
+        uint8_t er = lum0 >= lum1 ? r0 : r1, eg = lum0 >= lum1 ? g0 : g1, eb = lum0 >= lum1 ? b0 : b1;
+        uint32_t w32 = 0;
+        for (int i = 0; i < 16; i++) {
+            unsigned id = (bits >> (i * 2)) & 3u;
+            uint32_t w = id == 3u ? 0u : id == 2u ? 2u : ((id == 0u) == (lum0 >= lum1)) ? 3u : 1u;
+            w32 |= w << (i * 2);
+        }
+        astc_write_1p_w2_rgb(out, 0, 0, 0, er, eg, eb, w32);
+        return;
+    }
+    /* RGBA_DXT1 punch-through: dual-plane RGB (plane 0) + exact 0/255 alpha (plane 1) */
+    int c0_darker = ((int)r0 + g0 + b0) <= ((int)r1 + g1 + b1);
+    uint64_t w64 = 0;
+    for (int i = 0; i < 16; i++) {
+        unsigned id = (bits >> (i * 2)) & 3u;
+        uint64_t wc = id == 0u ? 0u : id == 1u ? 3u : id == 2u ? 1u : (c0_darker ? 0u : 3u);
+        uint64_t wa = id == 3u ? 0u : 3u;
+        w64 |= (wc | (wa << 2)) << (i * 4);
+    }
+    astc_write_2p_w2_rgba(out, r0, g0, b0, 0, r1, g1, b1, 255, w64);
+}
+
+static void transcode_bc3_block_astc4x4(const uint8_t *blk, uint8_t out[16]) {
+    uint8_t a0 = blk[0], a1 = blk[1];
+    uint8_t apal[8];
+    apal[0] = a0; apal[1] = a1;
+    if (a0 > a1) {
+        for (int k = 0; k < 6; k++) apal[2 + k] = (uint8_t)(((6 - k) * (int)a0 + (1 + k) * (int)a1 + 3) / 7);
+    } else {
+        for (int k = 0; k < 4; k++) apal[2 + k] = (uint8_t)(((4 - k) * (int)a0 + (1 + k) * (int)a1 + 2) / 5);
+        apal[6] = 0; apal[7] = 255;
+    }
+    uint64_t abits = (uint64_t)blk[2] | ((uint64_t)blk[3] << 8) | ((uint64_t)blk[4] << 16)
+                   | ((uint64_t)blk[5] << 24) | ((uint64_t)blk[6] << 32) | ((uint64_t)blk[7] << 40);
+    uint8_t av[16];
+    int amin = 255, amax = 0;
+    for (int i = 0; i < 16; i++) {
+        uint8_t v = apal[(abits >> (i * 3)) & 7u];
+        av[i] = v;
+        if (v < amin) amin = v;
+        if (v > amax) amax = v;
+    }
+
+    uint16_t c0 = (uint16_t)(blk[8] | (blk[9] << 8)), c1 = (uint16_t)(blk[10] | (blk[11] << 8));
+    uint32_t cbits;
+    memcpy(&cbits, blk + 12, 4);
+    uint8_t r0, g0, b0, r1, g1, b1;
+    astc_unpack565(c0, &r0, &g0, &b0);
+    astc_unpack565(c1, &r1, &g1, &b1);
+
+    /* Fast path 1: constant alpha across the 4x4 block -> 100% exact 8-bit endpoints, zero BISE */
+    if (amin == amax) {
+        if (c0 == c1) { astc_write_void_extent(out, r0, g0, b0, (uint8_t)amin); return; }
+        astc_write_1p_w2_rgba(out, r0, g0, b0, (uint8_t)amin, r1, g1, b1, (uint8_t)amin, bc1_idx_to_w2(cbits));
+        return;
+    }
+
+    /* Fast path 2: constant RGB across the 4x4 block (fonts, particles, alpha masks) -> 3-bit (8-level) exact alpha! */
+    int rgb_const = (c0 == c1) || (cbits == 0u) || (cbits == 0x55555555u) || (cbits == 0xAAAAAAAAu) || (cbits == 0xFFFFFFFFu);
+    if (rgb_const) {
+        uint8_t cr = r0, cg = g0, cb = b0;
+        unsigned cid = cbits & 3u;
+        if (c0 != c1 && cid != 0u) {
+            if (cid == 1u) { cr = r1; cg = g1; cb = b1; }
+            else if (cid == 2u) { cr = (uint8_t)((2 * r0 + r1 + 1) / 3); cg = (uint8_t)((2 * g0 + g1 + 1) / 3); cb = (uint8_t)((2 * b0 + b1 + 1) / 3); }
+            else { cr = (uint8_t)((r0 + 2 * r1 + 1) / 3); cg = (uint8_t)((g0 + 2 * g1 + 1) / 3); cb = (uint8_t)((b0 + 2 * b1 + 1) / 3); }
+        }
+        uint64_t w48 = 0;
+        int span = amax - amin;
+        for (int i = 0; i < 16; i++) {
+            uint64_t w = (uint64_t)(((av[i] - amin) * 7 + (span >> 1)) / span);
+            w48 |= w << (i * 3);
+        }
+        if (cr == cg && cg == cb) {
+            /* CEM=4 (LDR Luminance+Alpha Direct, 4 x 8-bit exact endpoints, mode 0x053 = 3-bit weights) */
+            uint64_t c32 = (uint64_t)cr | ((uint64_t)cr << 8) | ((uint64_t)amin << 16) | ((uint64_t)amax << 24);
+            uint64_t lo = 0x053ULL | (4ULL << 13) | (c32 << 17);
+            uint64_t hi = astc_bitrev64(w48);
+            astc_store128(out, lo, hi);
+        } else {
+            /* CEM=12 (LDR RGBA Direct, 8 x 192-level endpoints, mode 0x053 = 3-bit weights) */
+            AstcQEntry qr = g_astc_q192[cr], qg = g_astc_q192[cg], qb = g_astc_q192[cb];
+            AstcQEntry qa0 = g_astc_q192[amin], qa1 = g_astc_q192[amax];
+            uint8_t m[8] = { qr.m, qr.m, qg.m, qg.m, qb.m, qb.m, qa0.m, qa1.m };
+            uint8_t t[8] = { qr.t, qr.t, qg.t, qg.t, qb.t, qb.t, qa0.t, qa1.t };
+            uint64_t lo = 0x053ULL | (12ULL << 13), hi = 0;
+            int pos = 17;
+            astc_put_trit_seq(&lo, &hi, &pos, 6, 8, m, t);
+            hi |= astc_bitrev64(w48);
+            astc_store128(out, lo, hi);
+        }
+        return;
+    }
+
+    /* General case: varying RGB and varying alpha -> dual-plane 4x4 (mode 0x442, CEM=12, CCS=3) */
+    uint32_t wrgb = bc1_idx_to_w2(cbits);
+    int ua0 = g_astc_q48[amin].u, ua1 = g_astc_q48[amax].u;
+    int span = ua1 - ua0;
+    uint64_t w64 = 0;
+    for (int i = 0; i < 16; i++) {
+        uint64_t wc = (wrgb >> (i * 2)) & 3u;
+        int wa_i = span > 0 ? (((int)av[i] - ua0) * 3 + (span >> 1)) / span : 0;
+        if (wa_i < 0) wa_i = 0; else if (wa_i > 3) wa_i = 3;
+        w64 |= (wc | ((uint64_t)wa_i << 2)) << (i * 4);
+    }
+    astc_write_2p_w2_rgba(out, r0, g0, b0, (uint8_t)amin, r1, g1, b1, (uint8_t)amax, w64);
+}
+
+int tex_transcode_bc_to_astc4x4(int nf, const void *src, int w, int h, uint8_t *dst) {
+    const TexFormat *f = tex_format(nf);
+    if (!f || (f->codec != TEX_CODEC_BC1 && f->codec != TEX_CODEC_BC3)) return -1;
+    astc_enc_init();
+    int wb = (w + 3) >> 2, hb = (h + 3) >> 2;
+    size_t nblk = (size_t)wb * (size_t)hb;
+    const uint8_t *s = (const uint8_t *)src;
+    if (f->codec == TEX_CODEC_BC1) {
+        int has_a = f->ncomp == 4;
+        for (size_t i = 0; i < nblk; i++) transcode_bc1_block_astc4x4(s + i * 8, dst + i * 16, has_a);
+    } else {
+        for (size_t i = 0; i < nblk; i++) transcode_bc3_block_astc4x4(s + i * 16, dst + i * 16);
+    }
+    return 0;
+}
+
 /* ================================================================ uncompressed -> RGBA8 */
 static inline uint8_t f2u8(float f) { return (uint8_t)(f <= 0 ? 0 : f >= 1 ? 255 : (int)(f * 255.0f + 0.5f)); }
 static inline float u11f(uint32_t v) {     /* 11-bit float (5e6m), 10-bit float (5e5m) via m bits */

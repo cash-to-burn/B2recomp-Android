@@ -97,7 +97,11 @@ static BOOL cv_sleep(CONDITION_VARIABLE *v, DWORD ms, void (*release)(void *), v
     release(lock);
     while (v->seq == seq) {
         if (ms == INFINITE) pthread_cond_wait(&v->c, &v->m);
+#if defined(__ANDROID__) && __ANDROID_API__ < 30
+        else if (pthread_cond_timedwait_monotonic_np(&v->c, &v->m, &dl) == ETIMEDOUT) { timed_out = v->seq == seq; break; }
+#else
         else if (pthread_cond_clockwait(&v->c, &v->m, CLOCK_MONOTONIC, &dl) == ETIMEDOUT) { timed_out = v->seq == seq; break; }
+#endif
     }
     pthread_mutex_unlock(&v->m);
     acquire(lock);
@@ -172,7 +176,12 @@ static void obj_unref(Obj *o) {
     if (o->fd >= 0) close(o->fd);
     pthread_mutex_destroy(&o->m); pthread_cond_destroy(&o->c); free(o);
 }
-DWORD GetCurrentThreadId(void) { return (DWORD)syscall(SYS_gettid); }
+static __thread DWORD t_cached_tid;
+DWORD GetCurrentThreadId(void) {
+    DWORD t = t_cached_tid;
+    if (__builtin_expect(!t, 0)) t = t_cached_tid = (DWORD)syscall(SYS_gettid);
+    return t;
+}
 static void *thread_main(void *p) {
     Obj *o = p;
     pthread_mutex_lock(&o->m);
@@ -340,8 +349,50 @@ void ExitProcess(UINT code) { fflush(NULL); _exit((int)code); }
 
 /* ---- fibers (ucontext) and fiber-local storage */
 #define FLS_SLOTS 64
+#if defined(__ANDROID__) && defined(__aarch64__)
+typedef struct { uint64_t x[13]; uint64_t d[8]; } arm64_fctx_t; /* x19..x30, sp, d8..d15 */
+extern void arm64_swap_fctx(arm64_fctx_t *from, const arm64_fctx_t *to);
+__asm__(
+    ".text\n"
+    ".align 4\n"
+    ".global arm64_swap_fctx\n"
+    ".type arm64_swap_fctx, %function\n"
+    "arm64_swap_fctx:\n"
+    "cbz x0, 1f\n"
+    "stp x19, x20, [x0, #0]\n"
+    "stp x21, x22, [x0, #16]\n"
+    "stp x23, x24, [x0, #32]\n"
+    "stp x25, x26, [x0, #48]\n"
+    "stp x27, x28, [x0, #64]\n"
+    "stp x29, x30, [x0, #80]\n"
+    "mov x2, sp\n"
+    "str x2, [x0, #96]\n"
+    "stp d8, d9, [x0, #104]\n"
+    "stp d10, d11, [x0, #120]\n"
+    "stp d12, d13, [x0, #136]\n"
+    "stp d14, d15, [x0, #152]\n"
+    "1:\n"
+    "ldp x19, x20, [x1, #0]\n"
+    "ldp x21, x22, [x1, #16]\n"
+    "ldp x23, x24, [x1, #32]\n"
+    "ldp x25, x26, [x1, #48]\n"
+    "ldp x27, x28, [x1, #64]\n"
+    "ldp x29, x30, [x1, #80]\n"
+    "ldr x2, [x1, #96]\n"
+    "mov sp, x2\n"
+    "ldp d8, d9, [x1, #104]\n"
+    "ldp d10, d11, [x1, #120]\n"
+    "ldp d12, d13, [x1, #136]\n"
+    "ldp d14, d15, [x1, #152]\n"
+    "ret\n"
+);
+#endif
 typedef struct Fiber {
+#if defined(__ANDROID__) && defined(__aarch64__)
+    arm64_fctx_t ctx;
+#else
     ucontext_t ctx;
+#endif
     void *stack;
     size_t stack_size;
     LPFIBER_START_ROUTINE fn;
@@ -379,7 +430,9 @@ void *ConvertThreadToFiber(void *param) {
     Fiber *f = calloc(1, sizeof *f);
     f->is_thread = 1; f->param = param;
     memcpy(f->fls, t_fls, sizeof f->fls);                 /* the thread's values stay its own */
+#if !(defined(__ANDROID__) && defined(__aarch64__))
     getcontext(&f->ctx);
+#endif
     t_fiber = f;
     return f;
 }
@@ -396,18 +449,30 @@ void *CreateFiberEx(SIZE_T commit, SIZE_T reserve, DWORD flags, LPFIBER_START_RO
     mprotect(mem, page, PROT_NONE);                       /* guard page below the stack */
     Fiber *f = calloc(1, sizeof *f);
     f->stack = mem; f->stack_size = size; f->fn = fn; f->param = param;
+#if defined(__ANDROID__) && defined(__aarch64__)
+    f->ctx.x[10] = 0;
+    f->ctx.x[11] = (uint64_t)(uintptr_t)fiber_entry;
+    f->ctx.x[12] = ((uint64_t)(uintptr_t)(mem + size)) & ~15ULL;
+#else
     getcontext(&f->ctx);
     f->ctx.uc_stack.ss_sp = mem + page;
     f->ctx.uc_stack.ss_size = size - page;
     f->ctx.uc_link = NULL;
     makecontext(&f->ctx, fiber_entry, 0);
+#endif
     return f;
 }
 void SwitchToFiber(void *fiber) {
     Fiber *from = t_fiber, *to = fiber;
+#if defined(__ANDROID__) && defined(__aarch64__)
+    if (!from || from == to) { t_fiber = to; if (!from) arm64_swap_fctx(NULL, &to->ctx); return; }
+    t_fiber = to;
+    arm64_swap_fctx(&from->ctx, &to->ctx);
+#else
     if (!from || from == to) { t_fiber = to; if (!from) setcontext(&to->ctx); return; }
     t_fiber = to;
     swapcontext(&from->ctx, &to->ctx);
+#endif
 }
 void DeleteFiber(void *fiber) {
     Fiber *f = fiber;
@@ -444,11 +509,19 @@ struct ww_pm_scan_arg { uint64_t size, flags, start, end, walk_end, vec, vec_len
 #define WW_PM_SCAN_CHECK_WPASYNC (1ull << 1)
 #define WW_PAGE_IS_WRITTEN (1ull << 1)
 #ifndef __NR_userfaultfd
+#ifdef __aarch64__
+#define __NR_userfaultfd 282                                  /* arm64 */
+#else
 #define __NR_userfaultfd 323                                  /* x86-64 */
+#endif
 #endif
 static int g_uffd = -1, g_pagemap = -1;
 static pthread_once_t g_ww_once = PTHREAD_ONCE_INIT;
 static void ww_init(void) {
+#ifdef __ANDROID__
+    printf("win32_compat: write watch disabled on Android (seccomp disallows userfaultfd): textures are hashed\n");
+    return;
+#else
     struct ww_uffdio_api api = { WW_UFFD_API, WW_UFFD_FEATURE_WP_ASYNC | WW_UFFD_FEATURE_WP_UNPOPULATED, 0 };
     if (getenv("SSBU_NO_WRITEWATCH")) return;                 /* the renderer's own switch: then nothing asks anyway */
     int fd = (int)syscall(__NR_userfaultfd, O_CLOEXEC | O_NONBLOCK | WW_UFFD_USER_MODE_ONLY);
@@ -458,6 +531,7 @@ static void ww_init(void) {
         printf("win32_compat: no write watch from this kernel (userfaultfd async write-protect / PAGEMAP_SCAN, Linux 6.7+: %s): textures are hashed\n", strerror(errno));
         if (fd >= 0) close(fd);
     }
+#endif
 }
 static int ww_protect(uintptr_t a, size_t n) {                 /* from now on [a, a+n) counts as not written */
     struct ww_uffdio_writeprotect wp = { { a, n }, WW_UFFDIO_WRITEPROTECT_MODE_WP };
@@ -655,17 +729,118 @@ BOOL IsBadReadPtr(const void *p, UINT_PTR n) {
 
 /* ---- modules */
 static const struct { const char *dll, *so; } k_libs[] = {
+#ifdef __ANDROID__
+    {"vulkan-1.dll", "libvulkan.so"}, {"sdl3.dll", "libSDL3.so"}, {"opengl32.dll", "libGLESv2.so"},
+    {"game.dll", "libgame.so"}, {"ssbu_glslang.dll", "libssbu_glslang.so"}, {"libopus-0.dll", "libopus.so"}, {"opus.dll", "libopus.so"},
+#else
     {"vulkan-1.dll", "libvulkan.so.1"}, {"sdl3.dll", "libSDL3.so.0"}, {"opengl32.dll", "libGL.so.1"},
     {"game.dll", "game.so"}, {"ssbu_glslang.dll", "libssbu_glslang.so"}, {"libopus-0.dll", "libopus.so.0"}, {"opus.dll", "libopus.so.0"},
+#endif
 };
+
+typedef void *(*pfn_vkGetInstanceProcAddr_t)(void *instance, const char *pName);
+static void *g_vk_custom_handle;
+static pfn_vkGetInstanceProcAddr_t g_vk_custom_gipa;
+static void *g_vk_custom_instance;
+static int g_vk_custom_disabled;
+static int g_vk_companion_loaded;
+
+const char *vk_custom_driver_path(void) {
+    if (g_vk_custom_disabled) return NULL;
+    const char *p = getenv("SSBU_VK_DRIVER");
+    return (p && *p) ? p : NULL;
+}
+
+int vk_custom_driver_is_active(void) {
+    return !g_vk_custom_disabled && g_vk_custom_handle != NULL;
+}
+
+void vk_custom_driver_set_instance(void *inst) {
+    g_vk_custom_instance = inst;
+}
+
+void vk_custom_driver_fallback(const char *reason) {
+    const char *p = getenv("SSBU_VK_DRIVER");
+    printf("vk_driver: falling back to system default Vulkan driver (libvulkan.so)%s%s (previous custom driver: %s)\n",
+           reason && *reason ? " — reason: " : "", reason && *reason ? reason : "", (p && *p) ? p : "none");
+    fflush(stdout);
+    g_vk_custom_disabled = 1;
+    g_vk_custom_instance = NULL;
+    g_vk_custom_gipa = NULL;
+    g_vk_custom_handle = NULL;
+    unsetenv("SSBU_VK_DRIVER");
+}
+
+static void vk_preload_companion_libs(const char *main_so) {
+    if (g_vk_companion_loaded) return;
+    g_vk_companion_loaded = 1;
+    const char *dir = getenv("SSBU_VK_DRIVER_DIR");
+    if (!dir || !*dir) return;
+    DIR *d = opendir(dir);
+    if (!d) return;
+    const char *main_base = strrchr(main_so, '/') ? strrchr(main_so, '/') + 1 : main_so;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        size_t len = strlen(de->d_name);
+        if (len < 4 || strcmp(de->d_name + len - 3, ".so") != 0) continue;
+        if (!strcmp(de->d_name, main_base)) continue;
+        char full[PATH_MAX];
+        snprintf(full, sizeof full, "%s/%s", dir, de->d_name);
+        void *ch = dlopen(full, RTLD_NOW | RTLD_GLOBAL);
+        printf("vk_driver: companion library %s -> %s (%s)\n", full, ch ? "loaded" : "skipped", ch ? "ok" : dlerror());
+    }
+    closedir(d);
+    fflush(stdout);
+}
+
+static void *vk_open_driver(const char *default_so, int flags) {
+    const char *custom = vk_custom_driver_path();
+    if (custom) {
+        if (g_vk_custom_handle) return g_vk_custom_handle;
+        vk_preload_companion_libs(custom);
+        const char *drv_name = getenv("SSBU_VK_DRIVER_NAME");
+        printf("vk_driver: loading custom Vulkan driver '%s' from %s\n", (drv_name && *drv_name) ? drv_name : custom, custom);
+        fflush(stdout);
+        void *h = dlopen(custom, flags | RTLD_NOW);
+        if (!h) {
+            const char *err = dlerror();
+            vk_custom_driver_fallback(err ? err : "dlopen failed");
+        } else {
+            pfn_vkGetInstanceProcAddr_t gipa = (pfn_vkGetInstanceProcAddr_t)dlsym(h, "vkGetInstanceProcAddr");
+            if (!gipa) gipa = (pfn_vkGetInstanceProcAddr_t)dlsym(h, "vk_icdGetInstanceProcAddr");
+            if (!gipa) {
+                dlclose(h);
+                vk_custom_driver_fallback("library exports neither vkGetInstanceProcAddr nor vk_icdGetInstanceProcAddr");
+            } else {
+                g_vk_custom_handle = h;
+                g_vk_custom_gipa = gipa;
+                printf("vk_driver: custom Vulkan driver loaded (handle=%p, vkGetInstanceProcAddr=%p)\n", h, (void *)gipa);
+                fflush(stdout);
+                return h;
+            }
+        }
+    }
+    printf("vk_driver: loading system Vulkan driver (%s)\n", default_so);
+    fflush(stdout);
+    return dlopen(default_so, flags);
+}
+
 static void *open_named(const char *name, int flags) {
     char low[MAX_PATH];
     size_t i;
     for (i = 0; name[i] && i + 1 < sizeof low; i++) low[i] = (char)(name[i] >= 'A' && name[i] <= 'Z' ? name[i] + 32 : name[i]);
     low[i] = 0;
     const char *base = strrchr(low, '\\') ? strrchr(low, '\\') + 1 : strrchr(low, '/') ? strrchr(low, '/') + 1 : low;
+    if (!strcmp(base, "vulkan-1.dll") || !strcmp(base, "libvulkan.so") || !strcmp(base, "libvulkan.so.1")) {
+#ifdef __ANDROID__
+        return vk_open_driver("libvulkan.so", flags);
+#else
+        return vk_open_driver("libvulkan.so.1", flags);
+#endif
+    }
     for (size_t k = 0; k < sizeof k_libs / sizeof k_libs[0]; k++)
         if (!strcmp(base, k_libs[k].dll)) {
+#ifndef __ANDROID__
             if (!strcmp(k_libs[k].so, "game.so") || !strcmp(k_libs[k].so, "libssbu_glslang.so")) {   /* ours: beside the program */
                 char p[PATH_MAX], *s;
                 if (readlink("/proc/self/exe", p, sizeof p - 1) > 0 && (s = strrchr(p, '/'))) {
@@ -674,6 +849,7 @@ static void *open_named(const char *name, int flags) {
                     if (h) return h;
                 }
             }
+#endif
             return dlopen(k_libs[k].so, flags);
         }
     return dlopen(name, flags);
@@ -690,13 +866,35 @@ BOOL GetModuleHandleExA(DWORD flags, LPCSTR name, HMODULE *out) {
     *out = GetModuleHandleA(name);
     return *out != NULL;
 }
-void *GetProcAddress(HMODULE m, LPCSTR name) { return dlsym(m ? m : RTLD_DEFAULT, name); }
+void *GetProcAddress(HMODULE m, LPCSTR name) {
+    if (!name) return NULL;
+    if (m && m == g_vk_custom_handle && g_vk_custom_gipa) {
+        if (!strcmp(name, "vkGetInstanceProcAddr")) return (void *)g_vk_custom_gipa;
+        void *sym = dlsym(m, name);
+        if (!sym && g_vk_custom_instance) sym = g_vk_custom_gipa(g_vk_custom_instance, name);
+        if (!sym) sym = g_vk_custom_gipa(NULL, name);
+        return sym;
+    }
+    void *sym = dlsym(m ? m : RTLD_DEFAULT, name);
+    if (!sym && m && g_vk_custom_gipa && strncmp(name, "vk", 2) == 0) {
+        if (g_vk_custom_instance) sym = g_vk_custom_gipa(g_vk_custom_instance, name);
+        if (!sym) sym = g_vk_custom_gipa(NULL, name);
+    }
+    return sym;
+}
 BOOL FreeLibrary(HMODULE m) { return dlclose(m) == 0; }
 DWORD GetModuleFileNameA(HMODULE m, char *out, DWORD n) {
     char p[PATH_MAX];
     ssize_t k = -1;
+#ifdef __ANDROID__
+    if (!m) {
+        const char *root = getenv("B2RECOMP_ROOT");
+        k = (ssize_t)snprintf(p, sizeof p, "%s/build/game_native", (root && *root) ? root : "/sdcard/B2recomp");
+    }
+#else
     if (!m) k = readlink("/proc/self/exe", p, sizeof p - 1);
     else { struct link_map *lm; if (!dlinfo(m, RTLD_DI_LINKMAP, &lm) && lm->l_name && *lm->l_name) { snprintf(p, sizeof p, "%s", lm->l_name); k = (ssize_t)strlen(p); } }
+#endif
     if (k <= 0 || !n) return 0;
     p[k] = 0;
     snprintf(out, n, "%s", p);
@@ -790,7 +988,12 @@ BOOL GetFileAttributesExA(LPCSTR path, GET_FILEEX_INFO_LEVELS lvl, void *out) {
 DWORD GetTempPathA(DWORD n, char *out) {
     const char *t = getenv("TMPDIR");
     char b[PATH_MAX];
-    snprintf(b, sizeof b, "%s/", t && *t ? t : "/tmp");
+#ifdef __ANDROID__
+    const char *def = "/data/local/tmp";
+#else
+    const char *def = "/tmp";
+#endif
+    snprintf(b, sizeof b, "%s/", t && *t ? t : def);
     if (strlen(b) + 1 > n) return (DWORD)strlen(b) + 1;
     memcpy(out, b, strlen(b) + 1);
     return (DWORD)strlen(b);
@@ -1085,9 +1288,15 @@ HANDLE CreateMutexA(SECURITY_ATTRIBUTES *sa, BOOL owned, LPCSTR name) {
     Obj *o = obj_new(H_MUTEX);
     if (name && *name) {
         const char *dir = getenv("XDG_RUNTIME_DIR");
+        if (!dir || !*dir) dir = getenv("TMPDIR");
         char path[PATH_MAX];
-        snprintf(path, sizeof path, "%s/%s.lock", dir && *dir ? dir : "/tmp", name);
-        for (char *c = path + strlen(dir && *dir ? dir : "/tmp") + 1; *c; c++) if (*c == '/' || *c == '\\') *c = '_';
+#ifdef __ANDROID__
+        const char *def = "/sdcard/B2recomp/cache";
+#else
+        const char *def = "/tmp";
+#endif
+        snprintf(path, sizeof path, "%s/%s.lock", dir && *dir ? dir : def, name);
+        for (char *c = path + strlen(dir && *dir ? dir : def) + 1; *c; c++) if (*c == '/' || *c == '\\') *c = '_';
         o->fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
         if (o->fd < 0) { obj_unref(o); return NULL; }
     }
@@ -1300,7 +1509,26 @@ void GetSystemInfo(SYSTEM_INFO *si) {
  * one thread with tgkill; SA_RESTART, so a wait it interrupts goes on), with glibc's backtrace() and the unwind tables of
  * the program and game.so. What it waits for comes from /proc/self/task/<tid>: state, kernel wait channel, the system call
  * it is in and its first argument (a futex address). */
+#ifdef __ANDROID__
+#include <unwind.h>
+struct bt_state { void **pc; int n, max; };
+static _Unwind_Reason_Code bt_cb(struct _Unwind_Context *ctx, void *arg) {
+    struct bt_state *s = arg;
+    uintptr_t ip = _Unwind_GetIP(ctx);
+    if (ip) {
+        if (s->n < s->max) s->pc[s->n++] = (void *)ip;
+        else return _URC_END_OF_STACK;
+    }
+    return _URC_NO_REASON;
+}
+static int backtrace(void **pc, int max) {
+    struct bt_state s = { pc, 0, max };
+    _Unwind_Backtrace(bt_cb, &s);
+    return s.n;
+}
+#else
 #include <execinfo.h>
+#endif
 #include <elf.h>
 static struct { volatile pid_t tid; volatile int seq, done, n; uint64_t rip; void *pc[64]; } g_stk;
 static int lx_read_small(const char *path, char *out, size_t n);
@@ -1310,9 +1538,21 @@ static void stk_handler(int sig, siginfo_t *si, void *ucv) {
     if ((pid_t)syscall(SYS_gettid) == g_stk.tid) {
         int seq = g_stk.seq;
         void *pc[64];
+#ifdef __ANDROID__
+        int n = 0;
+        if (ucv) {
+            pc[n++] = (void *)(uintptr_t)((ucontext_t *)ucv)->uc_mcontext.pc;
+            pc[n++] = (void *)(uintptr_t)((ucontext_t *)ucv)->uc_mcontext.regs[30];
+        }
+#else
         int n = backtrace(pc, 64);
+#endif
         if (g_stk.seq == seq && !g_stk.done) {
+#if defined(__aarch64__)
+            g_stk.rip = (uint64_t)((ucontext_t *)ucv)->uc_mcontext.pc;
+#else
             g_stk.rip = (uint64_t)((ucontext_t *)ucv)->uc_mcontext.gregs[REG_RIP];
+#endif
             memcpy(g_stk.pc, pc, sizeof pc); g_stk.n = n;
             __atomic_store_n(&g_stk.done, 1, __ATOMIC_RELEASE);
         }
@@ -1408,7 +1648,11 @@ static void lxs_load(void) {                               /* the functions of t
     Elf64_Sym *sy = NULL;
     char *str = NULL;
     Dl_info di;
+#ifdef __ANDROID__
+    FILE *f = (dladdr((void *)lxs_load, &di) && di.dli_fname) ? fopen(di.dli_fname, "rb") : NULL;
+#else
     FILE *f = fopen("/proc/self/exe", "rb");
+#endif
     g_lxs_tried = 1;
     if (!f) return;
     if (fread(&eh, sizeof eh, 1, f) != 1 || memcmp(eh.e_ident, ELFMAG, SELFMAG) || eh.e_ident[EI_CLASS] != ELFCLASS64 || eh.e_shentsize != sizeof(Elf64_Shdr) || !eh.e_shnum) goto done;

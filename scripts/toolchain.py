@@ -23,7 +23,7 @@ import sys
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 BUILD = os.path.join(ROOT, 'build')
 DEPS = os.path.join(ROOT, 'deps')
-NAMES = ('mingw', 'msvc', 'linux')
+NAMES = ('mingw', 'msvc', 'linux', 'android')
 DEFAULT = 'mingw'
 
 
@@ -56,6 +56,7 @@ if NAME not in NAMES:
     sys.exit('TOOLCHAIN must be one of %s, not %r' % ('/'.join(NAMES), NAME))
 MINGW = NAME == 'mingw'
 LINUX = NAME == 'linux'
+ANDROID = NAME == 'android'
 # the default toolchain builds into the standard places; the other one beside them, in folders named after it
 OBJ = os.path.join(BUILD, 'obj' if NAME == DEFAULT else 'obj_' + NAME)        # lifted objects (compile_main.py)
 OUT = BUILD if NAME == DEFAULT else os.path.join(BUILD, 'out_' + NAME)       # game.dll, obj_host/, game_native.exe
@@ -69,6 +70,12 @@ if LINUX:                                                # [Recomps#1] the Linux
     OBJEXT, SHLIB, EXEEXT = '.o', '.so', ''
     EXTRA = ['-fdeclspec', '-fPIC']                      # __declspec(dllexport) of the shared headers; game.so is shared
     LIFTED_EXTRA = ['-g0']                               # the lifted code without debug info, as on Windows (zig cc adds -g)
+elif ANDROID:
+    OBJ = os.path.join(ROOT, 'build-android', 'obj')
+    OUT = os.path.join(ROOT, 'build-android')
+    OBJEXT, SHLIB, EXEEXT = '.o', '.so', ''
+    EXTRA = ['-fdeclspec', '-fPIC', '-march=armv8-a+lse']
+    LIFTED_EXTRA = ['-g0']
 
 if MINGW:
     LLVM_MINGW = need('LLVM_MINGW', 'llvm-mingw', 'bin/x86_64-w64-mingw32-clang.exe', 'llvm-mingw (TOOLCHAIN=mingw)')
@@ -96,6 +103,12 @@ elif LINUX:
     BIN = os.path.dirname(CLANG)
     OPTNONE = 5000                                       # clang 22 / 23 behave alike on the huge functions (toolchain-mingw.md 2.1)
     RUNTIME_LICENCE = None                               # glibc is the system's
+elif ANDROID:
+    ANDROID_NDK = need('ANDROID_NDK', 'android-ndk', 'toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android29-clang', 'Android NDK (TOOLCHAIN=android)')
+    BIN = os.path.join(ANDROID_NDK, 'toolchains', 'llvm', 'prebuilt', 'linux-x86_64', 'bin')
+    CLANG = os.path.join(BIN, 'aarch64-linux-android29-clang')
+    OPTNONE = 5000
+    RUNTIME_LICENCE = None
 else:
     BIN = os.path.join(need('LLVM_ROOT', 'llvm', 'bin/clang.exe', 'LLVM/clang 9.0.0 (TOOLCHAIN=msvc)'), 'bin')
     CLANG = os.path.join(BIN, 'clang.exe')

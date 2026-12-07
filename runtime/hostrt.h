@@ -7,13 +7,13 @@
 #include "runtime.h"
 
 #define GUEST_BASE 0x7100000000ULL
-#define IMPORT_BASE 0x7300000000ULL      /* placeholder addresses for symbols of other modules */
+#define IMPORT_BASE 0x7130000000ULL      /* placeholder addresses for symbols of other modules */
 #define IMPORT_SLOT 256ULL
 
 typedef void (*ImportFn)(Ctx *c);
 typedef struct { const char *name; ImportFn fn; } ImportDef;
 
-#define HOSTFN_BASE 0x7400000000ULL      /* placeholder addresses for host functions handed out at run time */
+#define HOSTFN_BASE 0x7140000000ULL      /* placeholder addresses for host functions handed out at run time */
 
 uint64_t hostfn_address(const char *name, ImportFn fn);
 const char *hostfn_current_name(void);

@@ -39,6 +39,10 @@
  * window; the Win32 entry stays in the list below, declared only, and is not required from the loader (vk_sym). */
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
+#ifdef __ANDROID__
+#include <sys/prctl.h>
+#include <sys/resource.h>
+#endif
 typedef struct VkWin32SurfaceCreateInfoKHR VkWin32SurfaceCreateInfoKHR;
 #endif
 #include "nvn_front.h"
@@ -131,8 +135,11 @@ static struct {
     VkFence fence;
     int fence_pending, alive, validate;
     VkSurfaceFormatKHR hdr10, scrgb;      /* [Recomps#1] finding 147: the HDR swapchains the surface offers (format 0 = none) */
+    VkFormat sdr_unorm, sdr_srgb;         /* supported 8-bit SDR formats matching platform preference */
     int hdr;                              /* the swapchain's output: 0 SDR (format), 1 HDR10, 2 scRGB (nvn_vk_draw.c hdr_*) */
-    VkImageView views[16];                /* HDR: the swapchain images' views (the HDR pass draws into them) */
+    uint32_t pre_transform;               /* swapchain surface transform applied in rotated present pass */
+    VkImageView views[16];                /* swapchain images' views (HDR / rotated present pass) */
+    VkFramebuffer fbs[16];                /* Vulkan 1.1 swapchain framebuffers for rotated present pass */
 } V;
 static volatile LONG64 g_vk_frames, g_vk_recreated, g_vk_skipped, g_vk_errors, g_vk_messages, g_vk_missing_calls;
 static int g_vk_missing_warn = -1;
@@ -195,10 +202,12 @@ static int has_name(const VkExtensionProperties *e, uint32_t n, const char *name
 
 /* ---------------------------------------------------------------- swapchain */
 static void wait_last_submit(void);
+static void present_async_wait(void);
 static int hdr_mode_want(void);                          /* nvn_vk_draw.c, finding 147: 0 SDR, 1 HDR10, 2 scRGB */
 static void hdr_views(int make);                         /* nvn_vk_draw.c: the swapchain images' views (1) / they and the 8-bit picture go (0) */
 static void swapchain_destroy(void) {
     if (!V.swapchain) return;
+    present_async_wait();
     wait_last_submit();                                  /* also resets the fence for the next submit */
     vkDeviceWaitIdle(V.device);
     hdr_views(0);
@@ -223,6 +232,9 @@ static int swapchain_create(void) {
     ci.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
     ci.surface = V.surface;
     ci.minImageCount = caps.minImageCount + 1 < 3 ? 3 : caps.minImageCount + 1;
+#ifdef __ANDROID__
+    if (ci.minImageCount < 4) ci.minImageCount = 4;
+#endif
     if (caps.maxImageCount && ci.minImageCount > caps.maxImageCount) ci.minImageCount = caps.maxImageCount;
     int hdr = hdr_mode_want();                           /* [Recomps#1] finding 147: an HDR swapchain; the frame reaches it through the HDR pass */
     VkSurfaceFormatKHR sf = hdr == 1 ? V.hdr10 : hdr == 2 ? V.scrgb : V.format;
@@ -231,8 +243,30 @@ static int swapchain_create(void) {
     ci.imageArrayLayers = 1;
     ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    ci.preTransform = caps.currentTransform;
-    ci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    ci.preTransform = (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
+                      ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR : caps.currentTransform;
+#ifdef __ANDROID__
+    if ((caps.currentTransform & (VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR | VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR | VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR)) &&
+        (caps.supportedTransforms & caps.currentTransform)) {
+        ci.preTransform = caps.currentTransform;
+        if (ci.preTransform & (VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR | VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR)) {
+            uint32_t t = ext.width; ext.width = ext.height; ext.height = t;
+        }
+        if (ext.width < caps.minImageExtent.width) ext.width = caps.minImageExtent.width;
+        if (ext.height < caps.minImageExtent.height) ext.height = caps.minImageExtent.height;
+        if (caps.maxImageExtent.width && ext.width > caps.maxImageExtent.width) ext.width = caps.maxImageExtent.width;
+        if (caps.maxImageExtent.height && ext.height > caps.maxImageExtent.height) ext.height = caps.maxImageExtent.height;
+        ci.imageExtent = ext;
+    }
+#endif
+    V.pre_transform = (uint32_t)ci.preTransform;
+    printf("nvn_vk: surface caps currentExtent=%ux%u min=%ux%u max=%ux%u currentTransform=0x%x supportedTransforms=0x%x -> preTransform=0x%x\n",
+           (unsigned)caps.currentExtent.width, (unsigned)caps.currentExtent.height,
+           (unsigned)caps.minImageExtent.width, (unsigned)caps.minImageExtent.height,
+           (unsigned)caps.maxImageExtent.width, (unsigned)caps.maxImageExtent.height,
+           (unsigned)caps.currentTransform, (unsigned)caps.supportedTransforms, (unsigned)ci.preTransform);
+    ci.compositeAlpha = (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR)
+                        ? VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR : VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
     ci.presentMode = V.mode;
     ci.clipped = VK_TRUE;
     r = vkCreateSwapchainKHR(V.device, &ci, NULL, &V.swapchain);
@@ -247,8 +281,15 @@ static int swapchain_create(void) {
 }
 
 /* ---------------------------------------------------------------- start */
-static void *vk_sym(const char *name) {
+static void *vk_sym_opt(const char *name) {
     void *p = (void *)GetProcAddress(V.loader, name);
+    if (!p && V.instance && vkGetInstanceProcAddr) p = (void *)vkGetInstanceProcAddr(V.instance, name);
+    if (!p && vkGetInstanceProcAddr) p = (void *)vkGetInstanceProcAddr(NULL, name);
+    return p;
+}
+
+static void *vk_sym(const char *name) {
+    void *p = vk_sym_opt(name);
 #ifndef _WIN32
     if (!p && !strcmp(name, "vkCreateWin32SurfaceKHR")) return NULL;
 #endif
@@ -256,19 +297,50 @@ static void *vk_sym(const char *name) {
     return p;
 }
 
+#ifndef _WIN32
+static int vk_try_fallback_to_system(const char *step, VkResult r) {
+    if (!vk_custom_driver_is_active()) return 0;
+    char reason[256];
+    if (r != VK_SUCCESS) snprintf(reason, sizeof reason, "%s failed (%s)", step, vk_result_name(r));
+    else snprintf(reason, sizeof reason, "%s failed", step);
+    if (V.surface && V.instance && vkDestroySurfaceKHR) { vkDestroySurfaceKHR(V.instance, V.surface, NULL); V.surface = 0; }
+    if (V.instance && vkDestroyInstance) { vkDestroyInstance(V.instance, NULL); V.instance = NULL; }
+    vk_custom_driver_fallback(reason);
+    SDL_Vulkan_UnloadLibrary();
+    SDL_SetHint(SDL_HINT_VULKAN_LIBRARY, "libvulkan.so");
+    SDL_Vulkan_LoadLibrary(NULL);
+    return 1;
+}
+#endif
+
 /* Render thread, once. Returns 1; any failure prints its cause and ends the process with code 5 (as the OpenGL path does). */
 int nvn_vk_init(void *hwnd) {
     static const char *const k_wanted[] = {"VK_KHR_swapchain", "VK_EXT_extended_dynamic_state3", "VK_EXT_vertex_input_dynamic_state", "VK_KHR_push_descriptor", "VK_EXT_custom_border_color",
                                            "VK_EXT_conservative_rasterization", "VK_EXT_external_memory_host", "VK_EXT_depth_clip_control", "VK_EXT_provoking_vertex", "VK_EXT_4444_formats",
-                                           "VK_EXT_index_type_uint8", "VK_EXT_full_screen_exclusive", "VK_EXT_blend_operation_advanced", "VK_KHR_pipeline_library"};
+                                           "VK_EXT_index_type_uint8", "VK_EXT_full_screen_exclusive", "VK_EXT_blend_operation_advanced", "VK_KHR_pipeline_library",
+                                           "VK_KHR_sampler_mirror_clamp_to_edge", "VK_KHR_image_format_list"};
     VkResult r;
+#ifndef _WIN32
+retry_with_system_driver:
+#endif
     V.hwnd = hwnd;
+    V.instance = NULL;
+    V.surface = 0;
     V.loader = LoadLibraryA("vulkan-1.dll");
     if (!V.loader) { printf("nvn_vk: vulkan-1.dll cannot be loaded (error %lu): no Vulkan driver on this PC\n", GetLastError()); fflush(stdout); ExitProcess(5); }
-#define X(ret, name, args) name = vk_sym(#name);
+    vkGetInstanceProcAddr = (void *)GetProcAddress(V.loader, "vkGetInstanceProcAddr");
+#define X(ret, name, args) name = vk_sym_opt(#name);
     VKF(X)
 #undef X
-    vkEnumerateInstanceVersion = (void *)GetProcAddress(V.loader, "vkEnumerateInstanceVersion");
+    if (!vkGetInstanceProcAddr || !vkEnumerateInstanceExtensionProperties || !vkCreateInstance) {
+#ifndef _WIN32
+        if (vk_try_fallback_to_system("global symbol resolution", VK_ERROR_INITIALIZATION_FAILED)) goto retry_with_system_driver;
+#endif
+        vk_sym("vkGetInstanceProcAddr");
+        vk_sym("vkEnumerateInstanceExtensionProperties");
+        vk_sym("vkCreateInstance");
+    }
+    vkEnumerateInstanceVersion = (void *)vk_sym_opt("vkEnumerateInstanceVersion");
     uint32_t loader_version = VK_MAKE_API_VERSION(0, 1, 0, 0);
     if (vkEnumerateInstanceVersion) vkEnumerateInstanceVersion(&loader_version);
 
@@ -276,7 +348,12 @@ int nvn_vk_init(void *hwnd) {
     VkExtensionProperties iext[128];
     uint32_t niext = 128;
     r = vkEnumerateInstanceExtensionProperties(NULL, &niext, iext);
-    if (r != VK_SUCCESS && r != VK_INCOMPLETE) vk_fatal("vkEnumerateInstanceExtensionProperties", r);
+    if (r != VK_SUCCESS && r != VK_INCOMPLETE) {
+#ifndef _WIN32
+        if (vk_try_fallback_to_system("vkEnumerateInstanceExtensionProperties", r)) goto retry_with_system_driver;
+#endif
+        vk_fatal("vkEnumerateInstanceExtensionProperties", r);
+    }
     const char *exts[6], *layers[1];
     uint32_t next = 0, nlayers = 0;
 #ifdef _WIN32
@@ -287,15 +364,21 @@ int nvn_vk_init(void *hwnd) {
     {   /* [Recomps#1] Linux: the surface extensions SDL needs for its window (VK_KHR_surface + xlib / xcb / wayland) */
         Uint32 n = 0;
         const char *const *se = SDL_Vulkan_GetInstanceExtensions(&n);
-        if (!se || !n) { printf("nvn_vk: SDL names no Vulkan surface extensions (%s)\n", SDL_GetError()); fflush(stdout); ExitProcess(5); }
+        if (!se || !n) {
+            if (vk_try_fallback_to_system("SDL_Vulkan_GetInstanceExtensions", VK_ERROR_EXTENSION_NOT_PRESENT)) goto retry_with_system_driver;
+            printf("nvn_vk: SDL names no Vulkan surface extensions (%s)\n", SDL_GetError()); fflush(stdout); ExitProcess(5);
+        }
         for (Uint32 i = 0; i < n && next < 3; i++) {
-            if (!has_name(iext, niext, se[i])) { printf("nvn_vk: the Vulkan loader has no %s (SDL video driver %s)\n", se[i], SDL_GetCurrentVideoDriver()); fflush(stdout); ExitProcess(5); }
+            if (!has_name(iext, niext, se[i])) {
+                if (vk_try_fallback_to_system(se[i], VK_ERROR_EXTENSION_NOT_PRESENT)) goto retry_with_system_driver;
+                printf("nvn_vk: the Vulkan loader has no %s (SDL video driver %s)\n", se[i], SDL_GetCurrentVideoDriver()); fflush(stdout); ExitProcess(5);
+            }
             exts[next++] = se[i];
         }
     }
 #endif
     { const char *e = getenv("SSBU_VK_VALIDATE"); V.validate = e && atoi(e) != 0; }
-    if (V.validate) {
+    if (V.validate && vkEnumerateInstanceLayerProperties) {
         static VkLayerProperties lp[64];
         uint32_t nlp = 64;
         int found = 0;
@@ -306,13 +389,24 @@ int nvn_vk_init(void *hwnd) {
     }
     VkApplicationInfo app;
     memset(&app, 0, sizeof app);
-    app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO; app.pApplicationName = "ssbu-native"; app.pEngineName = "nvn_vk"; app.apiVersion = VK_API_VERSION_1_3;
+    app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO; app.pApplicationName = "ssbu-native"; app.pEngineName = "nvn_vk"; app.apiVersion = loader_version < VK_API_VERSION_1_3 ? loader_version : VK_API_VERSION_1_3;
     VkInstanceCreateInfo ici;
     memset(&ici, 0, sizeof ici);
     ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO; ici.pApplicationInfo = &app;
     ici.enabledLayerCount = nlayers; ici.ppEnabledLayerNames = layers; ici.enabledExtensionCount = next; ici.ppEnabledExtensionNames = exts;
     r = vkCreateInstance(&ici, NULL, &V.instance);
-    if (r != VK_SUCCESS) vk_fatal("vkCreateInstance", r);
+    if (r != VK_SUCCESS) {
+#ifndef _WIN32
+        if (vk_try_fallback_to_system("vkCreateInstance", r)) goto retry_with_system_driver;
+#endif
+        vk_fatal("vkCreateInstance", r);
+    }
+#ifndef _WIN32
+    vk_custom_driver_set_instance(V.instance);
+#endif
+#define X(ret, name, args) name = vk_sym(#name);
+    VKF(X)
+#undef X
     if (V.validate) {
         vkCreateDebugUtilsMessengerEXT = (void *)vkGetInstanceProcAddr(V.instance, "vkCreateDebugUtilsMessengerEXT");
         vkDestroyDebugUtilsMessengerEXT = (void *)vkGetInstanceProcAddr(V.instance, "vkDestroyDebugUtilsMessengerEXT");
@@ -333,7 +427,10 @@ int nvn_vk_init(void *hwnd) {
     r = vkCreateWin32SurfaceKHR(V.instance, &si, NULL, &V.surface);
     if (r != VK_SUCCESS) vk_fatal("vkCreateWin32SurfaceKHR", r);
 #else
-    if (!SDL_Vulkan_CreateSurface((SDL_Window *)hwnd, V.instance, NULL, &V.surface)) { printf("nvn_vk: SDL_Vulkan_CreateSurface failed: %s\n", SDL_GetError()); fflush(stdout); ExitProcess(5); }
+    if (!SDL_Vulkan_CreateSurface((SDL_Window *)hwnd, V.instance, NULL, &V.surface)) {
+        if (vk_try_fallback_to_system("SDL_Vulkan_CreateSurface", VK_ERROR_SURFACE_LOST_KHR)) goto retry_with_system_driver;
+        printf("nvn_vk: SDL_Vulkan_CreateSurface failed: %s\n", SDL_GetError()); fflush(stdout); ExitProcess(5);
+    }
     printf("nvn_vk: surface from SDL (video driver %s)\n", SDL_GetCurrentVideoDriver());
 #endif
 
@@ -341,7 +438,12 @@ int nvn_vk_init(void *hwnd) {
     VkPhysicalDevice gpus[16];
     uint32_t ngpu = 16;
     r = vkEnumeratePhysicalDevices(V.instance, &ngpu, gpus);
-    if ((r != VK_SUCCESS && r != VK_INCOMPLETE) || !ngpu) { printf("nvn_vk: no Vulkan device (%s, %u devices)\n", vk_result_name(r), (unsigned)ngpu); fflush(stdout); ExitProcess(5); }
+    if ((r != VK_SUCCESS && r != VK_INCOMPLETE) || !ngpu) {
+#ifndef _WIN32
+        if (vk_try_fallback_to_system("vkEnumeratePhysicalDevices", r)) goto retry_with_system_driver;
+#endif
+        printf("nvn_vk: no Vulkan device (%s, %u devices)\n", vk_result_name(r), (unsigned)ngpu); fflush(stdout); ExitProcess(5);
+    }
     int forced = getenv("SSBU_VK_DEVICE") ? atoi(getenv("SSBU_VK_DEVICE")) : -1, best = -1, best_score = -1;
     uint32_t best_family = 0;
     if (forced < 0 && gfx_options()->gpu[0]) {    /* track O: gpu = <number> | <part of the name> in graphics.ini (the environment switch wins) */
@@ -371,14 +473,19 @@ int nvn_vk_init(void *hwnd) {
         }
         static const char *const k_type[5] = {"other", "integrated GPU", "discrete GPU", "virtual GPU", "CPU"};
         int type = p.deviceType >= 0 && p.deviceType <= 4 ? p.deviceType : 0;
-        int usable = family >= 0 && p.apiVersion >= VK_API_VERSION_1_3;
+        int usable = family >= 0 && p.apiVersion >= VK_API_VERSION_1_1;
         int score = !usable ? -1 : type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 3 : type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 2 : type == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU ? 1 : 0;
         printf("nvn_vk: device %u: %s (%s, vendor 0x%04x device 0x%04x), Vulkan %u.%u.%u, driver 0x%08x%s\n", (unsigned)i, p.deviceName, k_type[type], p.vendorID, p.deviceID,
                VK_API_VERSION_MAJOR(p.apiVersion), VK_API_VERSION_MINOR(p.apiVersion), VK_API_VERSION_PATCH(p.apiVersion), p.driverVersion,
-               family < 0 ? " - cannot present to the window with a graphics + compute queue" : p.apiVersion < VK_API_VERSION_1_3 ? " - below Vulkan 1.3" : "");
+               family < 0 ? " - cannot present to the window with a graphics + compute queue" : p.apiVersion < VK_API_VERSION_1_1 ? " - below Vulkan 1.1" : "");
         if (forced >= 0 ? (int)i == forced && usable : score > best_score) { best = (int)i; best_score = score; best_family = (uint32_t)family; }
     }
-    if (best < 0) { printf("nvn_vk: no usable Vulkan 1.3 device%s\n", forced >= 0 ? " (SSBU_VK_DEVICE names one that is not usable)" : ""); fflush(stdout); ExitProcess(5); }
+    if (best < 0) {
+#ifndef _WIN32
+        if (vk_try_fallback_to_system("no usable Vulkan 1.1+ physical device", VK_ERROR_INCOMPATIBLE_DRIVER)) goto retry_with_system_driver;
+#endif
+        printf("nvn_vk: no usable Vulkan 1.1+ device%s\n", forced >= 0 ? " (SSBU_VK_DEVICE names one that is not usable)" : ""); fflush(stdout); ExitProcess(5);
+    }
     V.gpu = gpus[best]; V.family = best_family;
     vkGetPhysicalDeviceProperties(V.gpu, &V.props);
 
@@ -386,11 +493,22 @@ int nvn_vk_init(void *hwnd) {
     uint32_t ndext = 512;
     r = vkEnumerateDeviceExtensionProperties(V.gpu, NULL, &ndext, dext);
     if (r != VK_SUCCESS && r != VK_INCOMPLETE) vk_fatal("vkEnumerateDeviceExtensionProperties", r);
-    printf("nvn_vk: using device %d: %s (loader Vulkan %u.%u.%u); extensions of the design:", best, V.props.deviceName, VK_API_VERSION_MAJOR(loader_version), VK_API_VERSION_MINOR(loader_version),
-           VK_API_VERSION_PATCH(loader_version));
+    printf("nvn_vk: using device %d: %s (loader Vulkan %u.%u.%u, driver=%s); extensions of the design:", best, V.props.deviceName, VK_API_VERSION_MAJOR(loader_version), VK_API_VERSION_MINOR(loader_version),
+           VK_API_VERSION_PATCH(loader_version),
+#ifndef _WIN32
+           vk_custom_driver_is_active() ? (getenv("SSBU_VK_DRIVER_NAME") ? getenv("SSBU_VK_DRIVER_NAME") : "custom") : "system"
+#else
+           "system"
+#endif
+           );
     for (unsigned i = 1; i < sizeof k_wanted / sizeof *k_wanted; i++) printf(" %s=%s", k_wanted[i] + 3, has_name(dext, ndext, k_wanted[i]) ? "yes" : "NO");
     printf("%s\n", r == VK_INCOMPLETE ? " (list cut at 512: NO may be wrong)" : "");
-    if (!has_name(dext, ndext, "VK_KHR_swapchain")) { printf("nvn_vk: the device has no VK_KHR_swapchain\n"); fflush(stdout); ExitProcess(5); }
+    if (!has_name(dext, ndext, "VK_KHR_swapchain")) {
+#ifndef _WIN32
+        if (vk_try_fallback_to_system("missing VK_KHR_swapchain", VK_ERROR_EXTENSION_NOT_PRESENT)) goto retry_with_system_driver;
+#endif
+        printf("nvn_vk: the device has no VK_KHR_swapchain\n"); fflush(stdout); ExitProcess(5);
+    }
 
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qi;
@@ -402,7 +520,12 @@ int nvn_vk_init(void *hwnd) {
     di.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO; di.queueCreateInfoCount = 1; di.pQueueCreateInfos = &qi; di.enabledExtensionCount = 1; di.ppEnabledExtensionNames = dev_exts;
     vkd_device_info(&di, dext, ndext);                    /* the extensions and features the drawing part uses */
     r = vkCreateDevice(V.gpu, &di, NULL, &V.device);
-    if (r != VK_SUCCESS) vk_fatal("vkCreateDevice", r);
+    if (r != VK_SUCCESS) {
+#ifndef _WIN32
+        if (vk_try_fallback_to_system("vkCreateDevice", r)) goto retry_with_system_driver;
+#endif
+        vk_fatal("vkCreateDevice", r);
+    }
     vkGetDeviceQueue(V.device, V.family, 0, &V.queue);
 
     /* surface format: 8-bit BGRA / RGBA UNORM, sRGB colour space (the window texture's values are shown as they are, as the OpenGL blit does) */
@@ -411,9 +534,24 @@ int nvn_vk_init(void *hwnd) {
     r = vkGetPhysicalDeviceSurfaceFormatsKHR(V.gpu, V.surface, &nfmt, fmts);
     if ((r != VK_SUCCESS && r != VK_INCOMPLETE) || !nfmt) vk_fatal("vkGetPhysicalDeviceSurfaceFormatsKHR", r);
     V.format.format = 0;
+#ifdef __ANDROID__
+    for (uint32_t i = 0; i < nfmt && !V.format.format; i++) if (fmts[i].format == VK_FORMAT_R8G8B8A8_UNORM && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) V.format = fmts[i];
+    for (uint32_t i = 0; i < nfmt && !V.format.format; i++) if (fmts[i].format == VK_FORMAT_B8G8R8A8_UNORM && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) V.format = fmts[i];
+#else
     for (uint32_t i = 0; i < nfmt && !V.format.format; i++) if (fmts[i].format == VK_FORMAT_B8G8R8A8_UNORM && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) V.format = fmts[i];
     for (uint32_t i = 0; i < nfmt && !V.format.format; i++) if (fmts[i].format == VK_FORMAT_R8G8B8A8_UNORM && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) V.format = fmts[i];
+#endif
     if (!V.format.format) { printf("nvn_vk: the surface offers no 8-bit UNORM format in the sRGB colour space (%u formats, first: %d)\n", (unsigned)nfmt, (int)fmts[0].format); fflush(stdout); ExitProcess(5); }
+    V.sdr_unorm = V.format.format;
+    V.sdr_srgb = 0;
+#ifdef __ANDROID__
+    for (uint32_t i = 0; i < nfmt && !V.sdr_srgb; i++) if (fmts[i].format == VK_FORMAT_R8G8B8A8_SRGB && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) V.sdr_srgb = fmts[i].format;
+    for (uint32_t i = 0; i < nfmt && !V.sdr_srgb; i++) if (fmts[i].format == VK_FORMAT_B8G8R8A8_SRGB && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) V.sdr_srgb = fmts[i].format;
+#else
+    for (uint32_t i = 0; i < nfmt && !V.sdr_srgb; i++) if (fmts[i].format == VK_FORMAT_B8G8R8A8_SRGB && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) V.sdr_srgb = fmts[i].format;
+    for (uint32_t i = 0; i < nfmt && !V.sdr_srgb; i++) if (fmts[i].format == VK_FORMAT_R8G8B8A8_SRGB && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) V.sdr_srgb = fmts[i].format;
+#endif
+    if (!V.sdr_srgb) V.sdr_srgb = V.sdr_unorm;
     for (uint32_t i = 0; i < nfmt; i++) {                /* [Recomps#1] finding 147: the two HDR swapchains Windows composes */
         if (fmts[i].format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 && fmts[i].colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT) V.hdr10 = fmts[i];
         if (fmts[i].format == VK_FORMAT_R16G16B16A16_SFLOAT && fmts[i].colorSpace == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT) V.scrgb = fmts[i];
@@ -503,7 +641,12 @@ static void present_colour(const float rgba[4]) {
         r = vkAcquireNextImageKHR(V.device, V.swapchain, 1000000000ull, V.acquired, NULL, &index);
     }
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) { vk_ok("vkAcquireNextImageKHR", r); InterlockedIncrement64(&g_vk_skipped); return; }
+#ifdef __ANDROID__
+    int suboptimal = 0;
+    if (r == VK_SUBOPTIMAL_KHR) r = VK_SUCCESS;
+#else
     int suboptimal = r == VK_SUBOPTIMAL_KHR;
+#endif
 
     VkCommandBufferBeginInfo bi;
     memset(&bi, 0, sizeof bi);
@@ -541,6 +684,9 @@ static void present_colour(const float rgba[4]) {
     pr.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
     pr.waitSemaphoreCount = 1; pr.pWaitSemaphores = &V.rendered; pr.swapchainCount = 1; pr.pSwapchains = &V.swapchain; pr.pImageIndices = &index;
     r = vkQueuePresentKHR(V.queue, &pr);
+#ifdef __ANDROID__
+    if (r == VK_SUBOPTIMAL_KHR) r = VK_SUCCESS;
+#endif
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR || suboptimal) { swapchain_destroy(); InterlockedIncrement64(&g_vk_recreated); }      /* made again at the next present */
     else vk_ok("vkQueuePresentKHR", r);
     InterlockedIncrement64(&g_vk_frames);
@@ -559,6 +705,7 @@ void nvn_vk_flush(int finish) { if (V.alive && finish) wait_last_submit(); }
 void nvn_vk_shutdown(void) {
     if (!V.alive) return;
     V.alive = 0;
+    present_async_wait();
     vk_ok("vkDeviceWaitIdle", vkDeviceWaitIdle(V.device));
     vkd_shutdown();
     if (V.swapchain) vkDestroySwapchainKHR(V.device, V.swapchain, NULL);

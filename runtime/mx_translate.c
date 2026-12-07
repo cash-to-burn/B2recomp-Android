@@ -32,7 +32,9 @@ typedef struct {
     int fail; char why[200], failop[40];
     uint32_t cbufs, in_attr, out_attr, tex_units, clip_out, ssbos;
     uint8_t regs[256], preds[8], in_comp[32], in_mode[32];
+    uint8_t rtag[256], rattr_n[256], rattr_c[256];
     int uses_gmem, uses_gstore, uses_cc, uses_layer_out, uses_vp_out, uses_psize, uses_lmem, insns, blocks, any_jump, uses_alpha;
+    int has_discard, writes_depth, writes_smask;
     uint8_t *reach, *leader;
     const uint8_t *base;                      /* instruction word 0 (a scheduling word) */
     uint32_t gubos;                           /* compute: uniform buffers reached through global memory */
@@ -48,6 +50,7 @@ typedef struct {
     char exitcode[4096];
     unsigned lmem_words, ssbo_word0;
     struct { uint8_t unit, shadow; uint16_t binding; char type[24]; } smp[64]; int nsmp;      /* target 1: named samplers used (SMP) */
+    int uses_sub_basic, uses_sub_ballot, uses_sub_quad, uses_sub_shuf;
 } Mx;
 
 const char *mx_opcode_name(uint64_t insn) {
@@ -94,7 +97,10 @@ static void fail(Mx *e, const char *op, const char *fmt, ...) {
  * B2's particle vertex shaders, which Vulkan ignores (mx_psize; the size comes from MXPC): it reads 0. */
 static int c0_unbacked(const Mx *e) { return e->in->target == 1 && e->in->stage != MX_COMPUTE; }
 static const char *X(Mx *e, unsigned r) { if (r == 255) return "0u"; e->regs[r] = 1; return S(e, "r%u", r); }
-static const char *D(Mx *e, unsigned r) { if (r == 255) return "rz"; e->regs[r] = 1; return S(e, "r%u", r); }
+static const char *D(Mx *e, unsigned r) { if (r == 255) return "rz"; e->regs[r] = 1; e->rtag[r] = 0; return S(e, "r%u", r); }
+static const char *cb_word(Mx *e, unsigned b, unsigned w) {
+    return e->in->target == 1 ? S(e, "c%u[%uu][%uu]", b, w >> 2, w & 3u) : S(e, "c%u[%uu]", b, w);
+}
 static const char *CB(Mx *e, uint64_t i) {                /* c[bits 34..38][bits 20..33 words] */
     unsigned b = MXB(i, 34, 5), w = MXB(i, 20, 14);
     if (b == 0 && w >= e->ssbo_word0 && w < e->ssbo_word0 + 64) {     /* NVN storage buffer descriptor {address, size}: a tagged fake address */
@@ -112,7 +118,7 @@ static const char *CB(Mx *e, uint64_t i) {                /* c[bits 34..38][bits
     }
     if (b == 0 && c0_unbacked(e)) return "0u";
     e->cbufs |= 1u << b;
-    return S(e, "c%u[%uu]", b, w);
+    return cb_word(e, b, w);
 }
 static const char *I20(Mx *e, uint64_t i) { uint32_t v = MXB(i, 20, 19); if (MXB(i, 56, 1)) v |= 0xfff80000u; return S(e, "0x%08xu", v); }
 static const char *F20(Mx *e, uint64_t i) { return S(e, "0x%08xu", (MXB(i, 20, 19) << 12) | (MXB(i, 56, 1) << 31)); }
@@ -121,12 +127,66 @@ static const char *I32(Mx *e, uint64_t i) { return S(e, "0x%08xu", MXB(i, 20, 32
 #define R20 X(e, MXB(i, 20, 8))
 #define R39 X(e, MXB(i, 39, 8))
 #define DST D(e, MXB(i, 0, 8))
-static const char *FN(Mx *e, const char *bits, int absv, int neg) { return S(e, "%s%s(F(%s))", neg ? "-" : "", absv ? "abs" : "", bits); }
+static const char *fhex_lit(Mx *e, const char *bits, int absv, int neg) {
+    uint32_t u = 0;
+    if (bits[0] == '0' && bits[1] == 'u' && bits[2] == 0) {
+        u = 0u;
+    } else if (bits[0] == '0' && bits[1] == 'x') {
+        char *end = NULL;
+        unsigned long v = strtoul(bits + 2, &end, 16);
+        if (!end || end[0] != 'u' || end[1] != 0) return NULL;
+        u = (uint32_t)v;
+    } else {
+        return NULL;
+    }
+    if (absv) u &= 0x7fffffffu;
+    if (neg) u ^= 0x80000000u;
+    uint32_t exp = (u >> 23) & 0xffu;
+    if (exp == 0xffu || (exp == 0 && (u & 0x7fffffu))) return NULL;
+    if (u == 0x00000000u) return "0.0";
+    if (u == 0x80000000u) return "(-0.0)";
+    if (u == 0x3f800000u) return "1.0";
+    if (u == 0xbf800000u) return "(-1.0)";
+    if (u == 0x3f000000u) return "0.5";
+    if (u == 0xbf000000u) return "(-0.5)";
+    if (u == 0x40000000u) return "2.0";
+    if (u == 0xc0000000u) return "(-2.0)";
+    if (u == 0x3e800000u) return "0.25";
+    if (u == 0x40800000u) return "4.0";
+    float f;
+    memcpy(&f, &u, 4);
+    char buf[32];
+    snprintf(buf, sizeof buf, "%.9g", (double)f);
+    float back = strtof(buf, NULL);
+    uint32_t bu;
+    memcpy(&bu, &back, 4);
+    if (bu != u) return NULL;
+    if (!strchr(buf, '.') && !strchr(buf, 'e') && !strchr(buf, 'E')) {
+        size_t l = strlen(buf);
+        if (l + 2 < sizeof buf) { buf[l] = '.'; buf[l + 1] = '0'; buf[l + 2] = 0; }
+    }
+    return buf[0] == '-' ? S(e, "(%s)", buf) : S(e, "%s", buf);
+}
+static const char *FN(Mx *e, const char *bits, int absv, int neg) {
+    const char *lit = fhex_lit(e, bits, absv, neg);
+    if (lit) return lit;
+    return S(e, "%s%s(F(%s))", neg ? "-" : "", absv ? "abs" : "", bits);
+}
 static const char *PR(Mx *e, unsigned p, int neg) { if (p == 7) return neg ? "false" : "true"; e->preds[p] = 1; return S(e, "%sp%u", neg ? "!" : "", p); }
 static const char *PD(Mx *e, unsigned p) { if (p == 7) return NULL; e->preds[p] = 1; return S(e, "p%u", p); }
 static const char *BOP(Mx *e, const char *a, const char *b, unsigned op) {
-    if (op == 0) return S(e, "(%s && %s)", a, b);
-    if (op == 1) return S(e, "(%s || %s)", a, b);
+    if (op == 0) {
+        if (!strcmp(b, "true")) return a;
+        if (!strcmp(a, "true")) return b;
+        if (!strcmp(a, "false") || !strcmp(b, "false")) return "false";
+        return S(e, "(%s && %s)", a, b);
+    }
+    if (op == 1) {
+        if (!strcmp(b, "false")) return a;
+        if (!strcmp(a, "false")) return b;
+        if (!strcmp(a, "true") || !strcmp(b, "true")) return "true";
+        return S(e, "(%s || %s)", a, b);
+    }
     if (op == 2) return S(e, "(%s != %s)", a, b);
     fail(e, "BOP", "invalid boolean operation 3");
     return "false";
@@ -187,6 +247,12 @@ static void fres(Mx *e, uint64_t i, const char *expr, int sat, int cc) {
     if (sat) emit(e, " f = clamp(f, 0.0, 1.0);");
     emit(e, " %s = U(f);", DST);
     if (cc) { e->uses_cc = 1; emit(e, " cz = f == 0.0 || isnan(f); cs = f < 0.0 || isnan(f); ccf = false; cov = false;"); }
+}
+static int vk_stage_has_sub(const Mx *e) {
+    static const uint32_t sbit[6] = {0x01u, 0x10u, 0x02u, 0x04u, 0x08u, 0x20u};
+    uint32_t b = (unsigned)e->in->stage < 6u ? sbit[e->in->stage] : 0u;
+    if (!b) return 0;
+    return e->in->sub_stages ? (e->in->sub_stages & b) != 0u : (e->in->stage == MX_FRAGMENT || e->in->stage == MX_COMPUTE);
 }
 static const char *fmz_mul(Mx *e, const char *a, const char *b, int fmz) {
     if (!fmz) return S(e, "%s * %s", a, b);
@@ -413,7 +479,7 @@ static const char *tf_scaled(Mx *e, int unit, const char *smp, const char *coord
     unsigned w = 96 + 4 * (unsigned)unit;
     e->uses_tf = 1; e->cbufs |= 4;
     if (off && *off) { coords = S(e, "(%s + %s)", coords, *off); *off = NULL; }
-    return S(e, "mx_tf(%s, textureSize(%s, 0), c2[%uu], c2[%uu])", coords, smp, w, w + 1);
+    return S(e, "mx_tf(%s, textureSize(%s, 0), %s, %s)", coords, smp, cb_word(e, 2, w), cb_word(e, 2, w + 1));
 }
 
 /* TLD (bound): integer coords, [lod] [offset] [sample] from Rb */
@@ -581,8 +647,13 @@ static void op_txq(Mx *e, uint64_t i) {
     if (unit < 0) return;
     if (mode != 1) { fail(e, "TXQ", "TXQ mode %u", mode); return; }
     unsigned w = 96 + 4 * (unsigned)unit;
-    emit(e, "uint lq = %s; uint lv = c2[%uu]; uvec4 tq = uvec4(c2[%uu] == 0u ? 0u : max(c2[%uu] >> lq, 1u), c2[%uu] == 0u ? 0u : max(c2[%uu] >> lq, 1u),"
-            " (lv >> 16) != 0u ? max(c2[%uu] >> lq, 1u) : c2[%uu], lv & 0xffffu);", A8, w + 3, w, w, w + 1, w + 1, w + 2, w + 2);
+    if (e->in->target == 1) {
+        emit(e, "uint lq = %s; uvec4 tw = c2[%uu]; uint lv = tw[3]; uvec4 tq = uvec4(tw[0] == 0u ? 0u : max(tw[0] >> lq, 1u), tw[1] == 0u ? 0u : max(tw[1] >> lq, 1u),"
+                " (lv >> 16) != 0u ? max(tw[2] >> lq, 1u) : tw[2], lv & 0xffffu);", A8, w >> 2);
+    } else {
+        emit(e, "uint lq = %s; uint lv = c2[%uu]; uvec4 tq = uvec4(c2[%uu] == 0u ? 0u : max(c2[%uu] >> lq, 1u), c2[%uu] == 0u ? 0u : max(c2[%uu] >> lq, 1u),"
+                " (lv >> 16) != 0u ? max(c2[%uu] >> lq, 1u) : c2[%uu], lv & 0xffffu);", A8, w + 3, w, w, w + 1, w + 1, w + 2, w + 2);
+    }
     for (unsigned k = 0; k < 4; k++) {
         if (!(mask >> k & 1)) continue;
         if (r != 255) emit(e, " %s = tq[%u];", D(e, r), k);
@@ -632,9 +703,13 @@ static void insn(Mx *e, unsigned pc, uint64_t i) {
     switch (op) {
     /* ---- moves, selects, predicates */
     case MXOP_MOV_reg: case MXOP_MOV_cbuf: case MXOP_MOV_imm: case MXOP_MOV32I: {
-        unsigned m = op == MXOP_MOV32I ? MXB(i, 12, 4) : MXB(i, 39, 4);
+        unsigned m = op == MXOP_MOV32I ? MXB(i, 12, 4) : MXB(i, 39, 4), rd = MXB(i, 0, 8), rb = MXB(i, 20, 8);
+        uint8_t tb = (op == MXOP_MOV_reg && rb != 255) ? e->rtag[rb] : 0, an = rb != 255 ? e->rattr_n[rb] : 0, ac = rb != 255 ? e->rattr_c[rb] : 0;
         b = op == MXOP_MOV_reg ? R20 : op == MXOP_MOV_cbuf ? CB(e, i) : op == MXOP_MOV_imm ? I20(e, i) : I32(e, i);
-        if (m == 0xf || m == 1) emit(e, "%s = %s;", DST, b);       /* other masks: suyu ignores the move too */
+        if (m == 0xf || m == 1) {
+            emit(e, "%s = %s;", DST, b);       /* other masks: suyu ignores the move too */
+            if (pred == 7 && m == 0xf && op == MXOP_MOV_reg && rd != 255 && tb) { e->rtag[rd] = tb; e->rattr_n[rd] = an; e->rattr_c[rd] = ac; }
+        }
         break;
     }
     case MXOP_SEL_reg: case MXOP_SEL_cbuf: case MXOP_SEL_imm:
@@ -689,8 +764,12 @@ static void insn(Mx *e, unsigned pc, uint64_t i) {
     case MXOP_S2R: {
         unsigned sr = MXB(i, 20, 8);
         const char *v;
+        int vk = e->in->target == 1;
         switch (sr) {
-        case 0x00: v = "gl_SubGroupInvocationARB"; break;
+        case 0x00:
+            if (vk) { e->uses_sub_basic = 1; v = "gl_SubgroupInvocationID"; }
+            else v = "gl_SubGroupInvocationARB";
+            break;
         case 0x11: v = e->in->stage == MX_GEOMETRY || e->in->stage == MX_TESS_CONTROL ? "uint(gl_InvocationID)" : "0u"; break;
         case 0x12: v = "0x3f800000u"; break;                     /* y direction: +1 (the window origin is applied by glClipControl) */
         case 0x13: v = e->in->stage == MX_FRAGMENT ? "(gl_HelperInvocation ? 0xffffffffu : 0u)" : "0u"; break;
@@ -704,11 +783,11 @@ static void insn(Mx *e, unsigned pc, uint64_t i) {
         case 0x25: v = "gl_WorkGroupID.x"; break;
         case 0x26: v = "gl_WorkGroupID.y"; break;
         case 0x27: v = "gl_WorkGroupID.z"; break;
-        case 0x38: v = "uint(gl_SubGroupEqMaskARB)"; break;
-        case 0x39: v = "uint(gl_SubGroupLtMaskARB)"; break;
-        case 0x3a: v = "uint(gl_SubGroupLeMaskARB)"; break;
-        case 0x3b: v = "uint(gl_SubGroupGtMaskARB)"; break;
-        case 0x3c: v = "uint(gl_SubGroupGeMaskARB)"; break;
+        case 0x38: if (vk) { e->uses_sub_ballot = 1; v = "gl_SubgroupEqMask.x"; } else v = "uint(gl_SubGroupEqMaskARB)"; break;
+        case 0x39: if (vk) { e->uses_sub_ballot = 1; v = "gl_SubgroupLtMask.x"; } else v = "uint(gl_SubGroupLtMaskARB)"; break;
+        case 0x3a: if (vk) { e->uses_sub_ballot = 1; v = "gl_SubgroupLeMask.x"; } else v = "uint(gl_SubGroupLeMaskARB)"; break;
+        case 0x3b: if (vk) { e->uses_sub_ballot = 1; v = "gl_SubgroupGtMask.x"; } else v = "uint(gl_SubGroupGtMaskARB)"; break;
+        case 0x3c: if (vk) { e->uses_sub_ballot = 1; v = "gl_SubgroupGeMask.x"; } else v = "uint(gl_SubGroupGeMaskARB)"; break;
         case 0x50: case 0x52: v = "0u"; break;                   /* clocks */
         default: v = NULL; break;
         }
@@ -724,6 +803,50 @@ static void insn(Mx *e, unsigned pc, uint64_t i) {
         if (MXB(i, 0, 8) != 255) emit(e, " %s = uint(ballotARB(vp));", DST);
         break;
     }
+    case MXOP_SHFL: {
+        int vk = e->in->target == 1;
+        unsigned mode = MXB(i, 30, 2), b_imm = MXB(i, 28, 1), c_imm = MXB(i, 29, 1), p_dst = MXB(i, 48, 3);
+        unsigned b_raw = MXB(i, 20, 8), c_raw = MXB(i, 34, 13);
+        const char *b_expr = b_imm ? S(e, "%uu", b_raw & 31u) : R20;
+        const char *c_expr = c_imm ? S(e, "0x%xu", c_raw) : R39;
+        const char *inv = vk ? "gl_SubgroupInvocationID" : "gl_SubGroupInvocationARB";
+        const char *dst_p = PD(e, p_dst);
+        int is_quad_w = c_imm && ((c_raw >> 8) & 0x1fu) == 0x1cu;
+        if (vk && !vk_stage_has_sub(e)) { fail(e, "SHFL", "subgroup ops not supported in stage %d", e->in->stage); break; }
+        if (vk && is_quad_w && e->in->has_sub_quad) {
+            e->uses_sub_quad = 1;
+            if (mode == 3u && b_imm && (b_raw & 31u) >= 1u && (b_raw & 31u) <= 3u && (c_raw & 3u) == 3u) {
+                static const char *const qswap[4] = {NULL, "subgroupQuadSwapHorizontal", "subgroupQuadSwapVertical", "subgroupQuadSwapDiagonal"};
+                emit(e, "uint res_ = %s(%s);", qswap[b_raw & 31u], A8);
+                if (MXB(i, 0, 8) != 255) emit(e, " %s = res_;", DST);
+                if (dst_p) emit(e, " %s = true;", dst_p);
+                break;
+            }
+            e->uses_sub_basic = 1;
+            emit(e, "uint ra_ = %s, q_ = %s & 3u, bv_ = (%s) & 31u, cl_ = %uu;", A8, inv, b_expr, c_raw & 3u);
+            emit(e, "uint q0_ = subgroupQuadBroadcast(ra_, 0u), q1_ = subgroupQuadBroadcast(ra_, 1u), q2_ = subgroupQuadBroadcast(ra_, 2u), q3_ = subgroupQuadBroadcast(ra_, 3u);");
+            if (mode == 0u) emit(e, "uint src_ = bv_ & 3u; bool ok_ = bv_ <= cl_;");
+            else if (mode == 1u) emit(e, "int s_ = int(q_) - int(bv_); bool ok_ = s_ >= int(cl_); uint src_ = uint(s_) & 3u;");
+            else if (mode == 2u) emit(e, "uint s_ = q_ + bv_; bool ok_ = s_ <= cl_; uint src_ = s_ & 3u;");
+            else emit(e, "uint s_ = q_ ^ bv_; bool ok_ = s_ <= cl_; uint src_ = s_ & 3u;");
+            emit(e, "uint res_ = ok_ ? (src_ == 0u ? q0_ : src_ == 1u ? q1_ : src_ == 2u ? q2_ : q3_) : ra_;");
+            if (MXB(i, 0, 8) != 255) emit(e, " %s = res_;", DST);
+            if (dst_p) emit(e, " %s = ok_;", dst_p);
+            break;
+        }
+        if (vk && !e->in->has_sub_shuf) { fail(e, "SHFL", "SHFL mode %u c=%s requires VK_SUBGROUP_FEATURE_SHUFFLE_BIT", mode, c_expr); break; }
+        e->uses_sub_basic = 1; e->uses_sub_shuf = 1;
+        emit(e, "uint ra_ = %s, id_ = %s, bv_ = (%s) & 31u, cv_ = %s;", A8, inv, b_expr, c_expr);
+        emit(e, "uint seg_ = (cv_ >> 8) & 31u, cl_ = cv_ & 31u, minl_ = id_ & seg_, maxl_ = minl_ | (cl_ & ~seg_);");
+        if (mode == 0u) emit(e, "uint src_ = minl_ | (bv_ & ~seg_); bool ok_ = src_ <= maxl_;");
+        else if (mode == 1u) emit(e, "int s_ = int(id_) - int(bv_); bool ok_ = s_ >= int(minl_ | (cl_ & ~seg_)); uint src_ = uint(s_);");
+        else if (mode == 2u) emit(e, "uint src_ = id_ + bv_; bool ok_ = src_ <= maxl_;");
+        else emit(e, "uint src_ = id_ ^ bv_; bool ok_ = src_ <= maxl_;");
+        emit(e, "uint res_ = subgroupShuffle(ra_, min(src_, gl_SubgroupSize - 1u));");
+        if (MXB(i, 0, 8) != 255) emit(e, " %s = ok_ ? res_ : ra_;", DST);
+        if (dst_p) emit(e, " %s = ok_;", dst_p);
+        break;
+    }
     case MXOP_NOP: case MXOP_DEPBAR: case MXOP_MEMBAR: case MXOP_VOTE_vtg: case MXOP_CCTL: case MXOP_CCTLL: case MXOP_SSY: case MXOP_PBK: case MXOP_PCNT:
         break;
 
@@ -732,15 +855,37 @@ static void insn(Mx *e, unsigned pc, uint64_t i) {
         b = op == MXOP_FADD_reg ? R20 : op == MXOP_FADD_cbuf ? CB(e, i) : F20(e, i);
         fres(e, i, S(e, "%s + %s", FN(e, A8, MXB(i, 46, 1), MXB(i, 48, 1)), FN(e, b, MXB(i, 49, 1), MXB(i, 45, 1))), MXB(i, 50, 1), MXB(i, 47, 1));
         break;
+    case MXOP_FSWZADD: {
+        int vk = e->in->target == 1;
+        unsigned movop = MXB(i, 28, 8);
+        if (vk && !vk_stage_has_sub(e)) { fail(e, "FSWZADD", "subgroup ops not supported in stage %d", e->in->stage); break; }
+        e->uses_sub_basic = 1;
+        emit(e, "uint swzop_ = (0x%xu >> ((%s & 3u) * 2u)) & 3u; float swz_a_ = F(%s), swz_b_ = F(%s);",
+             movop, vk ? "gl_SubgroupInvocationID" : "gl_SubGroupInvocationARB", A8, R20);
+        fres(e, i, "swzop_ == 0u ? (swz_a_ + swz_b_) : swzop_ == 1u ? (swz_a_ - swz_b_) : swzop_ == 2u ? (swz_b_ - swz_a_) : swz_b_",
+             (int)MXB(i, 50, 1), (int)MXB(i, 47, 1));
+        break;
+    }
     case MXOP_FADD32I:
         fres(e, i, S(e, "%s + %s", FN(e, A8, MXB(i, 54, 1), MXB(i, 56, 1)), FN(e, I32(e, i), MXB(i, 57, 1), MXB(i, 53, 1))), 0, MXB(i, 52, 1));
         break;
     case MXOP_FMUL_reg: case MXOP_FMUL_cbuf: case MXOP_FMUL_imm: case MXOP_FMUL32I: {
         static const char *const scale[8] = {"", " * 0.5", " * 0.25", " * 0.125", " * 8.0", " * 4.0", " * 2.0", ""};
         int is32 = op == MXOP_FMUL32I, fmz = (is32 ? MXB(i, 53, 2) : MXB(i, 44, 2)) == 2, sat = (int)(is32 ? MXB(i, 55, 1) : MXB(i, 50, 1));
+        int cc = (int)(is32 ? MXB(i, 52, 1) : MXB(i, 47, 1));
+        if (op == MXOP_FMUL_reg && e->in->stage == MX_FRAGMENT && !MXB(i, 41, 3) && !MXB(i, 48, 1) && !sat && !cc) {
+            unsigned ra = MXB(i, 8, 8), rb = MXB(i, 20, 8), rd = MXB(i, 0, 8);
+            uint8_t ta = ra != 255 ? e->rtag[ra] : 0, tb = rb != 255 ? e->rtag[rb] : 0;
+            if ((ta == 3 && tb == 2) || (tb == 3 && ta == 2)) {
+                unsigned src = ta == 3 ? ra : rb;
+                unsigned an = e->rattr_n[src], ac = e->rattr_c[src];
+                emit(e, "%s = U(in_attr%u[%u]);", D(e, rd), an, ac);
+                break;
+            }
+        }
         b = op == MXOP_FMUL_reg ? R20 : op == MXOP_FMUL_cbuf ? CB(e, i) : op == MXOP_FMUL_imm ? F20(e, i) : I32(e, i);
         const char *a = S(e, "(F(%s)%s)", A8, is32 ? "" : scale[MXB(i, 41, 3)]), *bb = FN(e, b, 0, is32 ? 0 : (int)MXB(i, 48, 1));
-        fres(e, i, fmz_mul(e, a, bb, fmz), sat, (int)(is32 ? MXB(i, 52, 1) : MXB(i, 47, 1)));
+        fres(e, i, fmz_mul(e, a, bb, fmz), sat, cc);
         break;
     }
     case MXOP_FFMA_reg: case MXOP_FFMA_rc: case MXOP_FFMA_cr: case MXOP_FFMA_imm: case MXOP_FFMA32I: {
@@ -760,7 +905,9 @@ static void insn(Mx *e, unsigned pc, uint64_t i) {
     case MXOP_FMNMX_reg: case MXOP_FMNMX_cbuf: case MXOP_FMNMX_imm: {
         b = op == MXOP_FMNMX_reg ? R20 : op == MXOP_FMNMX_cbuf ? CB(e, i) : F20(e, i);
         const char *fa = FN(e, A8, MXB(i, 46, 1), MXB(i, 48, 1)), *fb = FN(e, b, MXB(i, 49, 1), MXB(i, 45, 1));
-        fres(e, i, S(e, "%s ? min(%s, %s) : max(%s, %s)", PR(e, MXB(i, 39, 3), (int)MXB(i, 42, 1)), fa, fb, fa, fb), 0, MXB(i, 47, 1));
+        unsigned pr = MXB(i, 39, 3), pneg = (unsigned)MXB(i, 42, 1);
+        if (pr == 7) fres(e, i, S(e, "%s(%s, %s)", pneg ? "max" : "min", fa, fb), 0, MXB(i, 47, 1));
+        else fres(e, i, S(e, "%s ? min(%s, %s) : max(%s, %s)", PR(e, pr, (int)pneg), fa, fb, fa, fb), 0, MXB(i, 47, 1));
         break;
     }
     case MXOP_FSET_reg: case MXOP_FSET_cbuf: case MXOP_FSET_imm: {
@@ -792,9 +939,11 @@ static void insn(Mx *e, unsigned pc, uint64_t i) {
     }
     case MXOP_MUFU: {
         static const char *const fn[9] = {"cos(%s)", "sin(%s)", "exp2(%s)", "log2(%s)", "(1.0 / %s)", "inversesqrt(%s)", NULL, NULL, "sqrt(%s)"};
-        unsigned o = MXB(i, 20, 4);
+        unsigned o = MXB(i, 20, 4), ra = MXB(i, 8, 8), rd = MXB(i, 0, 8), absv = MXB(i, 46, 1), neg = MXB(i, 48, 1), sat = MXB(i, 50, 1);
         if (o > 8 || !fn[o]) { fail(e, "MUFU", "MUFU operation %u", o); break; }
-        fres(e, i, S(e, fn[o], FN(e, A8, MXB(i, 46, 1), MXB(i, 48, 1))), MXB(i, 50, 1), 0);
+        uint8_t ta = ra != 255 ? e->rtag[ra] : 0;
+        fres(e, i, S(e, fn[o], FN(e, A8, (int)absv, (int)neg)), (int)sat, 0);
+        if (pred == 7 && o == 4 && ta == 1 && !absv && !neg && !sat && rd != 255) e->rtag[rd] = 2;
         break;
     }
     case MXOP_RRO_reg: case MXOP_RRO_cbuf: case MXOP_RRO_imm:           /* range reduction before MUFU.SIN/COS/EX2: passed through (as suyu) */
@@ -939,9 +1088,15 @@ static void insn(Mx *e, unsigned pc, uint64_t i) {
     case MXOP_IMNMX_reg: case MXOP_IMNMX_cbuf: case MXOP_IMNMX_imm: {
         if (MXB(i, 43, 2)) { fail(e, "IMNMX.XLO", "IMNMX mode %u", MXB(i, 43, 2)); break; }
         b = op == MXOP_IMNMX_reg ? R20 : op == MXOP_IMNMX_cbuf ? CB(e, i) : I20(e, i);
-        const char *p = PR(e, MXB(i, 39, 3), (int)MXB(i, 42, 1));
-        if (MXB(i, 48, 1)) emit(e, "uint res = uint(%s ? min(int(%s), int(%s)) : max(int(%s), int(%s)));", p, A8, b, A8, b);
-        else emit(e, "uint res = %s ? min(%s, %s) : max(%s, %s);", p, A8, b, A8, b);
+        unsigned pr = MXB(i, 39, 3), pneg = (unsigned)MXB(i, 42, 1);
+        if (pr == 7) {
+            if (MXB(i, 48, 1)) emit(e, "uint res = uint(%s(int(%s), int(%s)));", pneg ? "max" : "min", A8, b);
+            else emit(e, "uint res = %s(%s, %s);", pneg ? "max" : "min", A8, b);
+        } else {
+            const char *p = PR(e, pr, (int)pneg);
+            if (MXB(i, 48, 1)) emit(e, "uint res = uint(%s ? min(int(%s), int(%s)) : max(int(%s), int(%s)));", p, A8, b, A8, b);
+            else emit(e, "uint res = %s ? min(%s, %s) : max(%s, %s);", p, A8, b, A8, b);
+        }
         emit(e, " %s = res;", DST);
         if (MXB(i, 47, 1)) setcc_int(e, "res");
         break;
@@ -991,10 +1146,9 @@ static void insn(Mx *e, unsigned pc, uint64_t i) {
         unsigned ms = MXB(i, 37, 2);
         if (MXB(i, 47, 1) || MXB(i, 48, 2) || ms == 1) { fail(e, "SHF", "SHF with CC/X or undefined max shift"); break; }
         b = (op == MXOP_SHF_l_reg || op == MXOP_SHF_r_reg) ? R20 : I20(e, i);
-        emit(e, "uint sh = %s; sh = %s; uint64_t v = packUint2x32(uvec2(%s, %s));", b, MXB(i, 50, 1) ? (ms == 0 ? "sh & 31u" : "sh & 63u") : (ms == 0 ? "min(sh, 32u)" : "min(sh, 63u)"), A8, R39);
-        if (!right) emit(e, " v = sh >= 64u ? 0ul : v << sh; %s = unpackUint2x32(v).y;", DST);
-        else if (ms == 3) emit(e, " v = uint64_t(int64_t(v) >> sh); %s = unpackUint2x32(v).x;", DST);
-        else emit(e, " v = sh >= 64u ? 0ul : v >> sh; %s = unpackUint2x32(v).x;", DST);
+        emit(e, "uint sh = %s; sh = %s;", b, MXB(i, 50, 1) ? (ms == 0 ? "sh & 31u" : "sh & 63u") : (ms == 0 ? "min(sh, 32u)" : "min(sh, 63u)"));
+        if (!right) emit(e, " %s = mx_shf_l(%s, %s, sh);", DST, A8, R39);
+        else emit(e, " %s = mx_shf_r(%s, %s, sh, %s);", DST, A8, R39, ms == 3 ? "true" : "false");
         break;
     }
     case MXOP_BFE_reg: case MXOP_BFE_cbuf: case MXOP_BFE_imm: {
@@ -1063,14 +1217,17 @@ static void insn(Mx *e, unsigned pc, uint64_t i) {
         if (mode != 0) { fail(e, "LDC.IS", "LDC mode %u", mode); break; }
         if (cb == 0 && c0_unbacked(e) && sz <= 5) { emit(e, "%s = 0u;", DST); if (sz == 5) emit(e, " %s = 0u;", D(e, rd == 255 ? 255 : rd + 1)); break; }      /* finding 124 */
         e->cbufs |= 1u << cb;
-        emit(e, "uint ad = %s + 0x%08xu, w = c%u[ad >> 2];", A8, (uint32_t)off, cb);
+        if (e->in->target == 1) emit(e, "uint ad = %s + 0x%08xu, wi = ad >> 2, w = c%u[wi >> 2][wi & 3u];", A8, (uint32_t)off, cb);
+        else emit(e, "uint ad = %s + 0x%08xu, w = c%u[ad >> 2];", A8, (uint32_t)off, cb);
         switch (sz) {
         case 0: emit(e, " %s = bitfieldExtract(w, int((ad & 3u) * 8u), 8);", DST); break;
         case 1: emit(e, " %s = uint(bitfieldExtract(int(w), int((ad & 3u) * 8u), 8));", DST); break;
         case 2: emit(e, " %s = bitfieldExtract(w, int((ad & 2u) * 8u), 16);", DST); break;
         case 3: emit(e, " %s = uint(bitfieldExtract(int(w), int((ad & 2u) * 8u), 16));", DST); break;
         case 4: emit(e, " %s = w;", DST); break;
-        case 5: emit(e, " %s = w; %s = c%u[(ad >> 2) + 1u];", DST, D(e, rd == 255 ? 255 : rd + 1), cb); break;
+        case 5: if (e->in->target == 1) emit(e, " %s = w; { uint w2 = wi + 1u; %s = c%u[w2 >> 2][w2 & 3u]; }", DST, D(e, rd == 255 ? 255 : rd + 1), cb);
+                else emit(e, " %s = w; %s = c%u[(ad >> 2) + 1u];", DST, D(e, rd == 255 ? 255 : rd + 1), cb);
+                break;
         default: fail(e, "LDC", "LDC size %u", sz); break;
         }
         break;
@@ -1095,19 +1252,42 @@ static void insn(Mx *e, unsigned pc, uint64_t i) {
         break;
     }
     case MXOP_IPA: {
-        unsigned a = MXB(i, 30, 8) * 4, mode = MXB(i, 54, 2);
+        unsigned a = MXB(i, 30, 8) * 4, mode = MXB(i, 54, 2), rd = MXB(i, 0, 8), rb = MXB(i, 20, 8);
         if (e->in->stage != MX_FRAGMENT) { fail(e, "IPA", "IPA outside a fragment shader"); break; }
         if (MXB(i, 38, 1) && MXB(i, 8, 8) != 255) { fail(e, "IPA.IDX", "indexed IPA"); break; }
+        int sat = (int)MXB(i, 51, 1);
+        if (pred == 7 && a == 0x7c && mode == 0 && !sat) {
+            const char *v = attr_in(e, a, 0);
+            emit(e, "float f = F(%s); %s = U(f);", v, D(e, rd));
+            if (rd != 255) e->rtag[rd] = 1;
+            break;
+        }
+        uint8_t tb = rb != 255 ? e->rtag[rb] : 0;
         const char *v = attr_in(e, a, 0);
-        emit(e, "float f = F(%s);", v);
         if (a >= 0x80 && a < 0x280) {
             unsigned n = (a - 0x80) >> 4, m = e->in->code[0x18 + n], eff = 0;
             for (int k = 0; k < 4; k++) if ((m >> (k * 2)) & 3) eff = (m >> (k * 2)) & 3;
+            if ((eff == 2 || eff == 0) && mode == 1 && tb == 2) {
+                if (sat) emit(e, "float f = F(%s); f = clamp(f, 0.0, 1.0); %s = U(f);", v, D(e, rd));
+                else emit(e, "%s = %s;", D(e, rd), v);
+                break;
+            }
+            emit(e, "float f = F(%s);", v);
             if (eff == 2 || eff == 0) emit(e, " f *= gl_FragCoord.w;");      /* hardware IPA returns attribute / w; the shader multiplies by w */
+            if (mode == 1) emit(e, " f *= F(%s);", R20);
+            if (sat) emit(e, " f = clamp(f, 0.0, 1.0);");
+            emit(e, " %s = U(f);", D(e, rd));
+            if (pred == 7 && (eff == 2 || eff == 0) && mode == 0 && !sat && rd != 255) {
+                e->rtag[rd] = 3;
+                e->rattr_n[rd] = (uint8_t)n;
+                e->rattr_c[rd] = (uint8_t)((a >> 2) & 3);
+            }
+            break;
         }
+        emit(e, "float f = F(%s);", v);
         if (mode == 1) emit(e, " f *= F(%s);", R20);
-        if (MXB(i, 51, 1)) emit(e, " f = clamp(f, 0.0, 1.0);");
-        emit(e, " %s = U(f);", DST);
+        if (sat) emit(e, " f = clamp(f, 0.0, 1.0);");
+        emit(e, " %s = U(f);", D(e, rd));
         break;
     }
     case MXOP_LDL: case MXOP_STL: case MXOP_LDS: case MXOP_STS: {       /* local memory (per invocation) and shared memory (per work group) */
@@ -1149,7 +1329,7 @@ static void insn(Mx *e, unsigned pc, uint64_t i) {
         unsigned scale = cbuf ? MXB(i, 51, 5) : MXB(i, 28, 5), neg = cbuf ? MXB(i, 56, 1) : MXB(i, 37, 1), x = cbuf ? MXB(i, 57, 1) : MXB(i, 38, 1);
         if (x || MXB(i, 47, 1) || MXB(i, 48, 3) != 7) { fail(e, "LEA.HI X/CC/P", "LEA.HI with extend, condition code or predicate output"); break; }
         b = cbuf ? CB(e, i) : R20;
-        emit(e, "uint64_t lo = packUint2x32(uvec2(%s, %s));%s %s = %s + unpackUint2x32(lo >> %uu).x;", A8, R39, neg ? " lo = ~lo + 1ul;" : "", DST, b, 32 - scale);
+        emit(e, "uint l0 = %s, h0 = %s;%s %s = %s + mx_shf_r(l0, h0, %uu, false);", A8, R39, neg ? " h0 = ~h0 + (l0 == 0u ? 1u : 0u); l0 = ~l0 + 1u;" : "", DST, b, 32 - scale);
         break;
     }
     case MXOP_SULD: case MXOP_SUST: {                       /* image load / store */
@@ -1223,10 +1403,16 @@ static void insn(Mx *e, unsigned pc, uint64_t i) {
         }
         break;
     }
-    case MXOP_KIL:
+    case MXOP_KIL: {
         if (e->in->stage != MX_FRAGMENT) { fail(e, "KIL", "KIL outside a fragment shader"); break; }
-        emit(e, "if (%s) discard;", FLOW(e, MXB(i, 0, 5)));
+        const char *fl = FLOW(e, MXB(i, 0, 5));
+        if (strcmp(fl, "false") != 0) {
+            e->has_discard = 1;
+            if (!strcmp(fl, "true")) emit(e, "discard;");
+            else emit(e, "if (%s) discard;", fl);
+        }
         break;
+    }
 
     /* ---- textures */
     case MXOP_TEX: op_tex(e, i); break;
@@ -1482,7 +1668,11 @@ static const char *const k_prelude =
     "  if (kind == 1u) return f >= 2147483648.0 ? 0x7fffffffu : f <= -2147483648.0 ? 0x80000000u : uint(int(f));\n"
     "  if (kind == 0u) return f >= 4294967296.0 ? 0xffffffffu : f <= 0.0 ? 0u : uint(f);\n"
     "  if (kind == 3u) return uint(int(clamp(f, -32768.0, 32767.0)));\n"
-    "  return uint(clamp(f, 0.0, 65535.0)); }\n";
+    "  return uint(clamp(f, 0.0, 65535.0)); }\n"
+    "uint mx_shf_l(uint lo, uint hi, uint sh) { return sh == 0u ? hi : sh < 32u ? ((hi << sh) | (lo >> (32u - sh))) : sh < 64u ? (lo << (sh - 32u)) : 0u; }\n"
+    "uint mx_shf_r(uint lo, uint hi, uint sh, bool ar) { return sh == 0u ? lo : sh < 32u ? ((lo >> sh) | (hi << (32u - sh))) : sh < 64u ? (ar ? uint(int(hi) >> int(sh - 32u)) : (hi >> (sh - 32u))) : (ar ? uint(int(hi) >> 31) : 0u); }\n";
+
+#include "mx_fs_opt.c"
 
 int mx_translate(const MxIn *in, MxOut *out) {
     Mx *e = calloc(1, sizeof *e);
@@ -1524,17 +1714,18 @@ int mx_translate(const MxIn *in, MxOut *out) {
                 else n += (size_t)snprintf(e->exitcode + n, sizeof e->exitcode - n, "0.0%s", k < 3 ? ", " : "");
             }
             n += (size_t)snprintf(e->exitcode + n, sizeof e->exitcode - n, "); ");
-            if (rt == 0) { e->uses_alpha = 1; n += (size_t)snprintf(e->exitcode + n, sizeof e->exitcode - n, "if (!mx_alpha_ok(frag0.a)) discard; "); }
+            if (rt == 0 && !in->no_alpha) { e->uses_alpha = 1; n += (size_t)snprintf(e->exitcode + n, sizeof e->exitcode - n, "if (!mx_alpha_ok(frag0.a)) discard; "); }
         }
-        if (flags & 1) { e->regs[reg] = 1; n += (size_t)snprintf(e->exitcode + n, sizeof e->exitcode - n, "gl_SampleMask[0] = int(r%u); ", reg); }
-        if (flags & 2) { e->regs[reg + 1] = 1; n += (size_t)snprintf(e->exitcode + n, sizeof e->exitcode - n, "gl_FragDepth = F(r%u); ", reg + 1); }
+        if (flags & 1) { e->writes_smask = 1; e->regs[reg] = 1; n += (size_t)snprintf(e->exitcode + n, sizeof e->exitcode - n, "gl_SampleMask[0] = int(r%u); ", reg); }
+        if (flags & 2) { e->writes_depth = 1; e->regs[reg + 1] = 1; n += (size_t)snprintf(e->exitcode + n, sizeof e->exitcode - n, "gl_FragDepth = F(r%u); ", reg + 1); }
         if (in->fragdebug && (omap & 15)) n += (size_t)snprintf(e->exitcode + n, sizeof e->exitcode - n, "frag0 = vec4(1.0, 0.0, 1.0, 1.0); ");
     }
 
     if (!e->fail) analyze(e);
     for (unsigned pc = 1; pc < e->words && !e->fail; pc++) {
         if (!e->reach[pc]) continue;
-        if (e->leader[pc] && e->any_jump) { emit(e, "case %uu:\n", pc); e->blocks++; }
+        if (e->leader[pc] && e->any_jump) { emit(e, "case %uu:\n", pc); e->blocks++; memset(e->rtag, 0, sizeof e->rtag); }
+        else if (e->leader[pc]) memset(e->rtag, 0, sizeof e->rtag);
         insn(e, pc, MXW(pc));
     }
     if (e->fail) {
@@ -1551,7 +1742,22 @@ int mx_translate(const MxIn *in, MxOut *out) {
         if (in->stage == MX_VERTEX) e->out_attr |= in->force_out;      /* declared and set to (0, 0, 0, 1) below */
         const int vk = in->target == 1;
         const char *set0 = vk ? "set = 0, " : "", *set1 = vk ? "set = 1, " : "";
-        if (vk) emit(&h, "#version 460\n#extension GL_ARB_gpu_shader_int64 : enable\n#extension GL_EXT_texture_shadow_lod : enable\n");
+        char *fso_decls = NULL, *fso_exit = NULL;
+        int fso_medp = 0;
+        const int fso_ok = vk ? fs_opt_pass(e, &fso_decls, &fso_exit, &fso_medp) : 0;
+        if (vk) {
+            emit(&h, "#version 460\n#extension GL_EXT_texture_shadow_lod : enable\n");
+            if (fso_ok && fso_medp)
+                emit(&h, "precision highp int;\nprecision highp float;\n");
+            if (e->uses_sub_basic || e->uses_sub_ballot || e->uses_sub_quad || e->uses_sub_shuf)
+                emit(&h, "#extension GL_KHR_shader_subgroup_basic : enable\n");
+            if (e->uses_sub_ballot)
+                emit(&h, "#extension GL_KHR_shader_subgroup_ballot : enable\n");
+            if (e->uses_sub_quad)
+                emit(&h, "#extension GL_KHR_shader_subgroup_quad : enable\n");
+            if (e->uses_sub_shuf)
+                emit(&h, "#extension GL_KHR_shader_subgroup_shuffle : enable\n#extension GL_KHR_shader_subgroup_shuffle_relative : enable\n");
+        }
         else
         emit(&h, "#version 460 compatibility\n#extension GL_ARB_bindless_texture : require\n#extension GL_NV_gpu_shader5 : enable\n#extension GL_ARB_gpu_shader_int64 : enable\n"
                  "#extension GL_ARB_shader_ballot : enable\n#extension GL_ARB_shader_group_vote : enable\n#extension GL_EXT_texture_shadow_lod : enable\n");
@@ -1563,7 +1769,10 @@ int mx_translate(const MxIn *in, MxOut *out) {
         if (vk && e->uses_tf) emit(&h, "ivec2 mx_tf(ivec2 p, ivec2 real, uint gw, uint gh) { ivec2 g = ivec2(int(gw), int(gh)); return (g.x <= 0 || g.y <= 0 || g == real) ? p : ivec2(floor((vec2(p) + 0.5) * vec2(real) / vec2(g))); }\n");
         if (vk && in->stage == MX_VERTEX) emit(&h, "float mx_psize;\n");
         for (int k = 0; vk && k < e->nsmp; k++) emit(&h, "layout(set = 1, binding = %u) uniform %s mx_t%u_%s;\n", (unsigned)e->smp[k].binding, e->smp[k].type, (unsigned)e->smp[k].unit, e->smp[k].type);
-        for (unsigned n = 0; n < 18; n++) if (e->cbufs >> n & 1) emit(&h, "layout(std430, %sbinding = %u) readonly buffer CB%u { uint c%u[]; };\n", set0, in->binding_base + n, n, n);
+        for (unsigned n = 0; n < 18; n++) if (e->cbufs >> n & 1) {
+            if (vk) emit(&h, "layout(std140, %sbinding = %u) uniform CB%u { uvec4 c%u[4096]; };\n", set0, in->binding_base + n, n, n);
+            else emit(&h, "layout(std430, %sbinding = %u) readonly buffer CB%u { uint c%u[]; };\n", set0, in->binding_base + n, n, n);
+        }
         if (in->stage == MX_VERTEX) {
             int nclip = 0;
             for (int k = 0; k < 8; k++) if (e->clip_out >> k & 1) nclip = k + 1;
@@ -1617,7 +1826,7 @@ int mx_translate(const MxIn *in, MxOut *out) {
         if (e->uses_gmem) {
             emit(&h, "uint mx_ldg(uint ad) { uint o = (ad & 0x07ffffffu) >> 2; switch (ad >> 27) {\n");
             for (unsigned k = 0; k < 16; k++) if (e->ssbos >> k & 1) emit(&h, " case %uu: return s%u[o];\n", k + 1, k);
-            for (unsigned k = 0; k < 15; k++) if (e->gubos >> k & 1) emit(&h, " case %uu: return c%u[o];\n", 17 + k, 3 + k);
+            for (unsigned k = 0; k < 15; k++) if (e->gubos >> k & 1) emit(&h, vk ? " case %uu: return c%u[o >> 2][o & 3u];\n" : " case %uu: return c%u[o];\n", 17 + k, 3 + k);
             emit(&h, " } return 0u; }\n");
         }
         if (e->uses_gstore) {
@@ -1632,22 +1841,29 @@ int mx_translate(const MxIn *in, MxOut *out) {
             if (vk && mx_vk_clip(in) == 1) for (int k = 0; k < 8; k++) if (e->clip_out >> k & 1 || (e->clip_out >> k) > 1) emit(&h, " gl_ClipDistance[%d] = 0.0;\n", k);      /* round 17: every declared element */
             for (unsigned n = 0; n < 32; n++) if (e->out_attr >> n & 1) emit(&h, " out_attr%u = vec4(0.0, 0.0, 0.0, 1.0);\n", n);
         }
-        int any = 0;
-        for (unsigned r = 0; r < 255; r++) if (e->regs[r]) { emit(&h, "%s r%u = 0u", any ? "," : " uint", r); any = 1; }
-        emit(&h, "%s uint rz = 0u;\n", any ? ";\n" : "");
-        any = 0;
-        for (unsigned p = 0; p < 7; p++) if (e->preds[p]) { emit(&h, "%s p%u = false", any ? "," : " bool", p); any = 1; }
-        if (any) emit(&h, ";\n");
-        if (e->any_jump) emit(&h, " uint pc = 1u;\n for (;;) { switch (pc) {\n");
-        size_t need = h.len + e->len + strlen(e->exitcode) + 256;
+        if (fso_ok) {
+            emit(&h, "%s", fso_decls);
+        } else {
+            int any = 0;
+            for (unsigned r = 0; r < 255; r++) if (e->regs[r]) { emit(&h, "%s r%u = 0u", any ? "," : " uint", r); any = 1; }
+            emit(&h, "%s uint rz = 0u;\n", any ? ";\n" : "");
+            any = 0;
+            for (unsigned p = 0; p < 7; p++) if (e->preds[p]) { emit(&h, "%s p%u = false", any ? "," : " bool", p); any = 1; }
+            if (any) emit(&h, ";\n");
+            if (e->any_jump) emit(&h, " uint pc = 1u;\n for (;;) { switch (pc) {\n");
+        }
+        const char *use_exit = (fso_ok && fso_exit) ? fso_exit : e->exitcode;
+        size_t need = h.len + e->len + strlen(use_exit) + 256;
         res = malloc(need);
         memcpy(res, h.s, h.len);
         memcpy(res + h.len, e->s, e->len);
         size_t n = h.len + e->len;
-        if (e->any_jump) n += (size_t)sprintf(res + n, " default: %s return;\n } }\n}\n", e->exitcode);
-        else n += (size_t)sprintf(res + n, " %s\n}\n", e->exitcode);
+        if (e->any_jump) n += (size_t)sprintf(res + n, " default: %s return;\n } }\n}\n", use_exit);
+        else n += (size_t)sprintf(res + n, " %s\n}\n", use_exit);
         res[n] = 0;
         free(h.s);
+        free(fso_decls);
+        free(fso_exit);
     }
     out->glsl = res;
     out->cbufs = e->cbufs; out->in_attr = e->in_attr; out->out_attr = e->out_attr; out->tex_units = e->tex_units;
@@ -1656,6 +1872,7 @@ int mx_translate(const MxIn *in, MxOut *out) {
     out->images = e->images; out->images_read = e->images_read; out->images_written = e->images_written;
     memcpy(out->image_gl_format, e->image_fmt, sizeof out->image_gl_format);
     out->insns = e->insns; out->blocks = e->blocks; out->uses_alpha = e->uses_alpha;
+    out->has_discard = e->has_discard; out->writes_depth = e->writes_depth; out->writes_smask = e->writes_smask;
     out->nsmp = e->nsmp; memcpy(out->smp, e->smp, sizeof out->smp);
 done:
     free(e->s); free(e->reach); free(e->leader); free(e->jt); free(e->stk_of); free(e->stks);

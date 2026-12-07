@@ -16,6 +16,110 @@
 #include "image_layout.h"          /* [Recomps#1] INIT_ARRAY_OFF / INIT_ARRAY_SIZE from our main.elf */
 #define INIT_ARRAY (GUEST_BASE + INIT_ARRAY_OFF)
 
+#ifdef __ANDROID__
+#include <SDL3/SDL_main.h>
+#include <android/log.h>
+#include <sys/stat.h>
+#include <sys/prctl.h>
+#include <pthread.h>
+
+__attribute__((constructor(101))) static void android_early_reserve(void) {
+    VirtualAlloc((void *)(uintptr_t)GUEST_BASE, IMAGE_SIZE, MEM_RESERVE, PAGE_NOACCESS);
+    VirtualAlloc((void *)(uintptr_t)IMPORT_BASE, 0x1000000, MEM_RESERVE, PAGE_NOACCESS);
+    VirtualAlloc((void *)(uintptr_t)0x7120000000ULL, 0x2000000, MEM_RESERVE, PAGE_NOACCESS);
+}
+
+static int g_log_pfd[2] = {-1, -1};
+static FILE *g_log_file;
+static void *android_log_thread(void *arg) {
+    (void)arg;
+    prctl(PR_SET_NAME, "B2_Log", 0, 0, 0);
+    char buf[1024];
+    ssize_t n;
+    while ((n = read(g_log_pfd[0], buf, sizeof buf - 1)) > 0) {
+        buf[n] = 0;
+        __android_log_write(ANDROID_LOG_INFO, "B2recomp", buf);
+        if (g_log_file) { fwrite(buf, 1, (size_t)n, g_log_file); fflush(g_log_file); }
+    }
+    return NULL;
+}
+
+static void android_mkdir_p(const char *dir) {
+    char tmp[512];
+    snprintf(tmp, sizeof tmp, "%s", dir);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') { *p = 0; mkdir(tmp, 0775); *p = '/'; }
+    }
+    mkdir(tmp, 0775);
+}
+
+static char g_android_elf[512];
+static void android_env_init(void) {
+    const char *root = getenv("B2RECOMP_ROOT");
+    if (!root || !*root) { root = "/sdcard/B2recomp"; setenv("B2RECOMP_ROOT", root, 1); }
+    char path[512];
+    static const char *const subdirs[] = { "build/play", "config", "userdata", "cache/vk", "mods", "exefs", "romfs" };
+    for (size_t i = 0; i < sizeof subdirs / sizeof subdirs[0]; i++) {
+        snprintf(path, sizeof path, "%s/%s", root, subdirs[i]);
+        android_mkdir_p(path);
+    }
+    snprintf(path, sizeof path, "%s/cache", root);
+    const char *internal_cache = "/data/data/org.b2recomp.app/cache";
+    android_mkdir_p("/data/data/org.b2recomp.app/cache/vk");
+    android_mkdir_p("/data/data/org.b2recomp.app/cache/vk_containers2");
+    if (access(internal_cache, W_OK) == 0) {
+        setenv("TMPDIR", internal_cache, 0);
+        setenv("XDG_RUNTIME_DIR", internal_cache, 0);
+        setenv("SSBU_VK_CACHE", "/data/data/org.b2recomp.app/cache/vk", 0);
+        setenv("SSBU_VK_CONTAINERS", "/data/data/org.b2recomp.app/cache/vk_containers2", 0);
+    } else {
+        setenv("TMPDIR", path, 0);
+        setenv("XDG_RUNTIME_DIR", path, 0);
+    }
+    setenv("SSBU_VK_STAGECOPY", "1", 0);
+    setenv("SSBU_VK_CSCAN", "0", 0);
+    setenv("SSBU_VK_SETSH_HOLD", "0", 0);
+    setenv("SSBU_VK_WATCHDOG", "0", 0);
+    setenv("SSBU_VK_GPUTIME", "0", 0);
+    setenv("SSBU_VK_FLASHLOG", "0", 0);
+    setenv("SSBU_PACE_HOLD", "0", 0);
+    setenv("SSBU_VK_SPLIT", "0", 0);
+    setenv("SSBU_VK_NOHOLD", "0", 0);
+    setenv("SSBU_VK_BARRIER", "1", 0);
+    setenv("SSBU_OBJ_LOCKFREE", "1", 0);
+    setenv("SSBU_HUD", "1", 0);
+    snprintf(path, sizeof path, "%s/romfs", root);
+    setenv("SSBU_ROMFS", path, 0);
+    snprintf(path, sizeof path, "%s/userdata", root);
+    setenv("SSBU_USERDATA", path, 0);
+    snprintf(path, sizeof path, "%s/exefs/sdk.elf", root);
+    setenv("SSBU_SDK_ELF", path, 0);
+    snprintf(g_android_elf, sizeof g_android_elf, "%s/exefs/main.elf", root);
+    snprintf(path, sizeof path, "%s/build/play/stdout.txt", root);
+    g_log_file = fopen(path, "w");
+    if (pipe(g_log_pfd) == 0) {
+        dup2(g_log_pfd[1], STDOUT_FILENO);
+        dup2(g_log_pfd[1], STDERR_FILENO);
+        close(g_log_pfd[1]);
+        pthread_t th;
+        pthread_create(&th, NULL, android_log_thread, NULL);
+        pthread_detach(th);
+    }
+    snprintf(path, sizeof path, "%s/build/play", root);
+    chdir(path);
+    printf("android_env_init: root=%s elf=%s\n", root, g_android_elf);
+    printf("android_env_init: prelaunch settings: driver=%s (%s) scale=%s present=%s nohold=%s hud=%s uncap=%s\n",
+           getenv("SSBU_VK_DRIVER") ? getenv("SSBU_VK_DRIVER") : "system(libvulkan.so)",
+           getenv("SSBU_VK_DRIVER_NAME") ? getenv("SSBU_VK_DRIVER_NAME") : "default",
+           getenv("SSBU_VK_SCALE") ? getenv("SSBU_VK_SCALE") : "default",
+           getenv("SSBU_VK_PRESENT") ? getenv("SSBU_VK_PRESENT") : "default",
+           getenv("SSBU_VK_NOHOLD") ? getenv("SSBU_VK_NOHOLD") : "default",
+           getenv("SSBU_HUD") ? getenv("SSBU_HUD") : "default",
+           getenv("RECOMPS_UNCAP") ? getenv("RECOMPS_UNCAP") : "0");
+    fflush(stdout);
+}
+#endif
+
 #define A0 (c->x[0])
 #define A1 (c->x[1])
 #define A2 (c->x[2])
@@ -234,6 +338,10 @@ void main_stack_report(void) {
 
 static DWORD WINAPI guest_main(LPVOID arg) {
     (void)arg;
+#ifdef __ANDROID__
+    prctl(PR_SET_NAME, "B2_GuestMain", 0, 0, 0);
+    prctl(PR_SET_TIMERSLACK, 10000, 0, 0, 0);
+#endif
     static Ctx c;
     /* close5: the main thread's stack has the size the program's own meta data asks for (main.npdm, META header +0x1c:
      * 0x100000 for this game; read from the file next to the ELF), with no-access pages below and above it, so that an
@@ -281,7 +389,12 @@ static DWORD WINAPI guest_main(LPVOID arg) {
 }
 
 int main(int argc, char **argv) {
+#ifdef __ANDROID__
+    android_env_init();
+    g_elf = (argc > 1 && argv[1] && argv[1][0]) ? argv[1] : g_android_elf;
+#else
     g_elf = argc > 1 ? argv[1] : "main.elf";        /* [Recomps#1] path of our main.elf; sdk.elf must sit beside it */
+#endif
     setvbuf(stdout, NULL, _IONBF, 0);
     {   /* pad tools and their self-test (nnpad_sdl.c): no game is started */
         int nnhid_pad_selftest(void), nnpad_tool(int, char **);
@@ -330,7 +443,12 @@ int main(int argc, char **argv) {
     HANDLE t = CreateThread(NULL, (SIZE_T)1 << 30, guest_main, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     if (getenv("SSBU_PROF")) { g_prof_target = t; CloseHandle(CreateThread(NULL, 0, profiler, NULL, 0, NULL)); }
     { void prof15_start(void); prof15_start(); }         /* prof15.c: SSBU_PROF15, every busy thread (test only; nothing without the variable) */
+#ifdef __ANDROID__
+    DWORD display_android_wait(HANDLE guest_thread, DWORD timeout_ms);
+    DWORD wr = display_android_wait(t, seconds > 0 ? (DWORD)seconds * 1000 : INFINITE);
+#else
     DWORD wr = WaitForSingleObject(t, seconds > 0 ? (DWORD)seconds * 1000 : INFINITE);
+#endif
     {   unsigned nvn_gl_held_ms(void);                   /* nvn_gl.c: time the presents were held for shader preparation is not run time */
         for (unsigned done = 0, h; wr == WAIT_TIMEOUT && (h = nvn_gl_held_ms()) > done + 50; done = h) wr = WaitForSingleObject(t, h - done);
     }

@@ -181,6 +181,9 @@ int tex_rule_mip_block_depth_log2(int depth, int bd0_log2);
  *    and are counted in tex_astc_hdr_blocks. Invalid blocks give the ASTC error colour magenta too. */
 int tex_decode_rgba8(int nvn_format, const void *src, int w, int h, uint8_t *dst);
 int tex_decode_rgba32f(int nvn_format, const void *src, int w, int h, float *dst);
+/* Direct block transcode of BC1/BC3 (0x41,0x42,0x44,0x45,0x46,0x48) -> ASTC 4x4 (16 bytes/block,
+ * 4x smaller than RGBA8 for native hardware ASTC decompression on mobile GPUs without BCn). */
+int tex_transcode_bc_to_astc4x4(int nvn_format, const void *src, int w, int h, uint8_t *dst);
 extern unsigned tex_astc_hdr_blocks, tex_astc_bad_blocks;      /* counters, informational */
 /* BC7, three-subset partition 56 (mode 2 only; mode 0 has 16 partitions): the published anchor table
  * gives texel 5 for the second subset, the NVIDIA GL driver (597.16, RTX 5000 Ada) decodes with texel 6.

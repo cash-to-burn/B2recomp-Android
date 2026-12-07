@@ -66,6 +66,11 @@ typedef struct {
      * per real pixel of the pass, 1.0 on a target that is not scaled), and the coordinates of a texelFetch from a 2D sampler
      * are mapped from the game's texel grid (the size table in c2) to the image's real one (textureSize). */
     int screen_scale;
+    /* Vulkan 1.1 subgroup capabilities from VkPhysicalDeviceSubgroupProperties (used by SHFL / FSWZADD / S2R). */
+    uint8_t has_sub_quad;
+    uint8_t has_sub_shuf;
+    uint32_t sub_stages;
+    int no_alpha;                    /* fragment stage: alpha test is ALWAYS (function 0 or >= 8), omit mx_alpha_ok() discard */
 } MxIn;
 
 typedef struct {
@@ -80,6 +85,7 @@ typedef struct {
     uint16_t image_gl_format[8];     /* internal format each used image must be bound with (typed accesses name their own) */
     uint32_t int_dep;                /* which bits of int_attrs / int_tex influenced the code (vertex: attrs, fragment: textures) */
     int insns, blocks, uses_alpha;
+    int has_discard, writes_depth, writes_smask;
     /* target 1: the samplers the text declares in set 1 (the back end binds a view of that type, or a dummy of that type) */
     struct { uint8_t unit, shadow; uint16_t binding; char type[24]; } smp[64];
     int nsmp;

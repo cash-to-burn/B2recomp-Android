@@ -24,9 +24,11 @@ typedef struct VStage {
     VkShaderModule mod; struct VStage *next, *next_h;
     VkPipeline lib, lib2; volatile LONG lib_state, lib2_state;      /* session 9 (SSBU_VK_GPL=2): the stage's pipeline library; lib2: a vertex stage with the empty fragment shader state */
     uint32_t vlay;                                 /* finding 116, a GPU without dynamic vertex input: the vertex layout this vertex stage was last drawn with (predictions take it) */
+    uint64_t cb1_off; uint32_t cb1_size; uint8_t cb1_ready;
+    uint8_t fs_flags;                              /* bit 0: has_discard, bit 1: writes_depth, bit 2: writes_smask */
 } VStage;
-#define MX_VK_VERSION 5u                         /* part of every hash: change it when mx_translate's Vulkan text or these records change */
-typedef struct { uint32_t magic; int32_t stage, code_len; uint32_t key[4], fo; uint64_t spv, hb; uint32_t cbufs, ssbos, ssbo_w, images, dep, tex_units, in_attr, out_attr; int32_t uses_alpha, nsmp; VSmp smp[64]; } StageRec;
+#define MX_VK_VERSION 16u                        /* part of every hash: change it when mx_translate's Vulkan text or these records change */
+typedef struct { uint32_t magic; int32_t stage, code_len; uint32_t key[4], fo; uint64_t spv, hb; uint32_t cbufs, ssbos, ssbo_w, images, dep, tex_units, in_attr, out_attr; int32_t uses_alpha, nsmp; uint32_t fs_flags; VSmp smp[64]; } StageRec;
 typedef struct { uint32_t magic, key[4], fo, dep, tex; uint64_t vh; } VarRec;      /* ..\cache\vk\stage\<stage>_<hb>.var: the variants of one code */
 #define STAGEREC_MAGIC (0x52545356u + MX_VK_VERSION)
 typedef struct { int stage, code_len, serial; const uint8_t *code, *cdata; uint32_t cdata_size, local[3], smem, lmem; } SSrc;
@@ -169,7 +171,7 @@ static int stage_rec_read(int s, uint64_t vh, StageRec *r) {
 static void vstage_from_rec(VStage *v, const StageRec *r, uint64_t vh, VkShaderModule mod) {
     v->h = vh; v->hb = r->hb; v->code_len = r->code_len; memcpy(v->key, r->key, 16); v->fo = r->fo;
     v->cbufs = r->cbufs; v->ssbos = r->ssbos; v->ssbo_w = r->ssbo_w; v->images = r->images; v->dep = r->dep; v->tex_units = r->tex_units; v->in_attr = r->in_attr; v->out_attr = r->out_attr;
-    v->uses_alpha = r->uses_alpha; v->nsmp = r->nsmp; memcpy(v->smp, r->smp, sizeof v->smp);
+    v->uses_alpha = r->uses_alpha; v->fs_flags = (uint8_t)r->fs_flags; v->nsmp = r->nsmp; memcpy(v->smp, r->smp, sizeof v->smp);
     v->mod = mod; v->ok = 1;
 }
 static int key_fits(int s, const uint32_t *want, const uint32_t *have, uint32_t dep, uint32_t tex) {
@@ -217,6 +219,7 @@ static void vstage_build(VStage *v, const SSrc *src) {
         memset(&in, 0, sizeof in); memset(&out, 0, sizeof out);
         in.stage = s; in.code = src->code; in.code_len = src->code_len; in.cdata = src->cdata; in.cdata_size = src->cdata ? src->cdata_size : 0;
         in.int_attrs = v->key[0]; in.sint_attrs = v->key[1]; in.int_tex = v->key[2]; in.sint_tex = v->key[3]; in.force_out = v->fo;
+        in.no_alpha = (s == 1 && !(v->fo & 1u)) ? 1 : 0;
         in.target = 1; in.binding_base = 40u * (unsigned)s; in.ssbo_base = 40u * (unsigned)s + 20; in.tex_base = 40u * (unsigned)s; in.image_base = 40u * (unsigned)s + 32; in.wmask_binding = 40u * (unsigned)s + 38;
         if (s == 5) {                              /* compute has a layout of its own (design, section 4): the bindings of stage 0 */
             in.binding_base = 0; in.ssbo_base = 20; in.tex_base = 0; in.image_base = 32; in.wmask_binding = 38; in.track_writes = 1;
@@ -224,7 +227,19 @@ static void vstage_build(VStage *v, const SSrc *src) {
         }
         snprintf(what, sizeof what, "program #%d %s stage", src->serial, s == 5 ? "compute" : s ? "fragment" : "vertex");
         if (s == 1 && RS_ON) in.screen_scale = 1;
-        if (!mx_translate(&in, &out)) { printf("nvn_vk: %s: machine code not translated: %s\n", what, out.why); fflush(stdout); }
+        in.has_sub_quad = (uint8_t)D.has_sub_quad; in.has_sub_shuf = (uint8_t)D.has_sub_shuf; in.sub_stages = D.sub_stages;
+        if (!mx_translate(&in, &out)) {
+            printf("nvn_vk: %s: machine code not translated: %s (code_len=%d)\n", what, out.why, in.code_len);
+            int off = in.stage == MX_COMPUTE ? 0 : 0x50;
+            for (int w = 0; off + w * 8 + 8 <= in.code_len && w < 256; w++) {
+                uint64_t qw;
+                memcpy(&qw, in.code + off + w * 8, 8);
+                if ((w & 3) == 0) printf("  [%3d]", w);
+                printf(" %016llx", (unsigned long long)qw);
+                if ((w & 3) == 3 || off + (w + 1) * 8 + 8 > in.code_len || w + 1 == 256) printf("\n");
+            }
+            fflush(stdout);
+        }
         else {
             uint64_t spv_hash = 0;
             if (getenv("SSBU_VK_GLSLDUMP")) {          /* [Recomps#1] TEST ONLY: SSBU_VK_GLSLDUMP (nvn_vk_draw.c), named by the variant hash v->h gets below */
@@ -234,7 +249,9 @@ static void vstage_build(VStage *v, const SSrc *src) {
             if (in.screen_scale) { InterlockedIncrement64(&g_rs_stages); if (strstr(out.glsl, "mx_fcs)")) InterlockedIncrement64(&g_rs_fcs); if (strstr(out.glsl, "mx_tf(")) InterlockedIncrement64(&g_rs_tf); }
             v->mod = module_from_glsl(s, out.glsl, what, &spv_hash);
             v->cbufs = out.cbufs; v->ssbos = out.ssbos; v->ssbo_w = out.ssbo_written; v->images = out.images; v->in_attr = out.in_attr; v->out_attr = out.out_attr;
-            v->dep = s == 0 ? out.int_dep : 0; v->tex_units = out.tex_units; v->uses_alpha = out.uses_alpha; v->nsmp = out.nsmp;
+            v->dep = s == 0 ? out.int_dep : 0; v->tex_units = out.tex_units; v->uses_alpha = out.uses_alpha;
+            v->fs_flags = (uint8_t)((out.has_discard ? 1u : 0u) | (out.writes_depth ? 2u : 0u) | (out.writes_smask ? 4u : 0u));
+            v->nsmp = out.nsmp;
             for (int i = 0; i < out.nsmp && i < 64; i++) {
                 const char *ty = out.smp[i].type;
                 int arr = strstr(ty, "Array") != NULL, dim = strstr(ty, "Cube") ? (arr ? DIM_CUBEA : DIM_CUBE) : strstr(ty, "3D") ? DIM_3D : strstr(ty, "1D") ? (arr ? DIM_1DA : DIM_1D) : (arr ? DIM_2DA : DIM_2D);
@@ -250,7 +267,7 @@ static void vstage_build(VStage *v, const SSrc *src) {
                 memset(&r, 0, sizeof r);
                 r.magic = STAGEREC_MAGIC; r.stage = s; r.code_len = v->code_len; memcpy(r.key, v->key, 16); r.fo = v->fo; r.spv = spv_hash; r.hb = v->hb;
                 r.cbufs = v->cbufs; r.ssbos = v->ssbos; r.ssbo_w = v->ssbo_w; r.images = v->images; r.dep = v->dep; r.tex_units = v->tex_units; r.in_attr = v->in_attr; r.out_attr = v->out_attr;
-                r.uses_alpha = v->uses_alpha; r.nsmp = v->nsmp; memcpy(r.smp, v->smp, sizeof r.smp);
+                r.uses_alpha = v->uses_alpha; r.fs_flags = v->fs_flags; r.nsmp = v->nsmp; memcpy(r.smp, v->smp, sizeof r.smp);
                 snprintf(path, sizeof path, "%s/stage/%d_%016llx.st", vkc_dir(), s, (unsigned long long)v->h);
                 if ((fp = fopen(path, "wb")) != NULL) { fwrite(&r, 1, sizeof r, fp); fclose(fp); }
                 memset(&e, 0, sizeof e);
@@ -295,7 +312,11 @@ static VStage *stage_ensure(const SSrc *src, uint64_t hb, const uint32_t *key, u
  * default: the picture is wrong for the frames in which something is left out. */
 static int skip_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("SSBU_VK_NOHOLD"); on = e ? atoi(e) != 0 : gfx_options()->shader_skip; } return on; }
 static int fight_recent(void);
+#ifdef __ANDROID__
+static int skip_active(void) { return skip_on(); }
+#else
 static int skip_active(void) { return skip_on() && fight_recent(); }
+#endif
 static LONG64 g_skip_n, g_skip_frames, g_skip_fr_n, g_skip_stage, g_skip_pipe;
 static int g_skip_flag;                            /* set by vstage_get when it returned NULL because the stage is being made */
 static void skip_queue_stage(const SSrc *src, const uint32_t *key, uint32_t fo);
@@ -303,25 +324,21 @@ static void skip_note(int what, uint64_t vh, uint64_t fh) {
     g_skip_n++; g_skip_fr_n++; if (what) g_skip_pipe++; else g_skip_stage++;
     { static int nl; if (nl++ < 600) printf("nvn_vk_skip: frame %lld: a draw left out, its %s was not ready: vertex code %016llx, fragment code %016llx\n", (long long)nvn_front_frame_next(), what ? "pipeline (stage library or link)" : "stage", (unsigned long long)vh, (unsigned long long)fh); }
 }
-static VStage *vstage_get(Prog *p, int s, const uint32_t *key, uint32_t fo) {
-    Stage *st = &p->st[s];
-    VStage *v = st->vk;
+static __attribute__((noinline)) VStage *vstage_get_slow(Prog *p, Stage *st, int s, const uint32_t *key, uint32_t fo) {
     SSrc src;
     int how;
-    if (!st->code) return NULL;
-    if (v && v->state == 2 && v->fo == fo && key_fits(s, key, v->key, v->dep, v->tex_units)) return v->ok ? v : NULL;
     if (!ssrc_of(&src, p, s)) return NULL;
     if (s != 5 && skip_active()) {                 /* shader_wait = skip: only what is ready */
         VStage *busy = NULL;
         uint64_t hb = ssrc_hb(&src);
         EnterCriticalSection(&g_sh_lock);
-        v = vstage_find(hb, src.stage, src.code_len, key, fo, &busy);
+        VStage *v = vstage_find(hb, src.stage, src.code_len, key, fo, &busy);
         int ready = v && v->state == 2;
         LeaveCriticalSection(&g_sh_lock);
         if (!ready) { if (!v && !busy) skip_queue_stage(&src, key, fo); g_skip_flag = 1; skip_note(0, s ? 0 : hb, s ? hb : 0); return NULL; }
     }
     LONG64 t0 = tk();
-    v = stage_ensure(&src, ssrc_hb(&src), key, fo, &how);
+    VStage *v = stage_ensure(&src, ssrc_hb(&src), key, fo, &how);
     if (how) { LONG64 dt = tk() - t0; hold_note(how == 1 ? H_STAGE_DRAW : H_STAGE_WAIT, dt); g_tm[6] += dt;
         if (holdlog_on()) { LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
             printf("nvn_vk_hold: frame %lld (%s): %s STAGE %s, %.2f ms: program #%d, code %016llx, key asked %x %x %x %x (kept %x %x %x %x), forced outputs %x; %s\n", (long long)nvn_front_frame_next(), g_in_fight ? "fight" : "no fight",
@@ -333,10 +350,17 @@ static VStage *vstage_get(Prog *p, int s, const uint32_t *key, uint32_t fo) {
     st->vk = v; memcpy(v->local, st->local, sizeof v->local);
     return v->ok ? v : NULL;
 }
+static inline VStage *vstage_get(Prog *p, int s, const uint32_t *key, uint32_t fo) {
+    Stage *st = &p->st[s];
+    VStage *v = st->vk;
+    if (__builtin_expect(!st->code, 0)) return NULL;
+    if (__builtin_expect(v && v->state == 2 && v->fo == fo && key_fits(s, key, v->key, v->dep, v->tex_units), 1)) return v->ok ? v : NULL;
+    return vstage_get_slow(p, st, s, key, fo);
+}
 
 /* ---------------------------------------------------------------- pipelines */
-typedef struct { uint32_t vs, fs, chanmask, sample_mask; int32_t cfmt[8], dfmt; uint8_t topo_class, ncolor, samples, poly, a2c, dclamp, logic, sshade, blend_on, pad[3]; uint8_t blend[8][8]; } PKey;
-typedef struct Pipe { PKey k; VkPipeline p, p_fast; /* p_fast: the pipeline linked at once, after the optimised one took its place */ VkPipelineLayout layout; VkDescriptorSetLayout dl[2]; int nb[2], push0; VStage *vs, *fs; volatile LONG state; uint8_t recorded, predicted, used, libbed, lib_how; struct Pipe *next; } Pipe;      /* libbed: linked from libraries (layout and set layouts belong to the pair library); lib_how: 0 the pair library was there, 1 compiled by this build, 2 waited for */      /* state: 0 queued for a worker, 1 being made, 2 made */
+typedef struct { uint32_t vs, fs, chanmask, sample_mask; int32_t cfmt[8], dfmt; uint64_t ds_state; uint8_t topo_class, ncolor, samples, poly, a2c, dclamp, logic, sshade, blend_on, cull, ff, dbe, rd, prim_topo, restart, pad[3]; uint8_t blend[8][8]; } PKey;
+typedef struct Pipe { PKey k; VkPipeline p, p_fast; /* p_fast: the pipeline linked at once, after the optimised one took its place */ VkPipelineLayout layout; VkDescriptorSetLayout dl[2]; int nb[2], push0; uint8_t dyn0; VStage *vs, *fs; VkDescriptorUpdateTemplate ut0; uint8_t ut0_init; volatile LONG state; uint8_t recorded, predicted, used, libbed, lib_how; struct Pipe *next; } Pipe;      /* libbed: linked from libraries (layout and set layouts belong to the pair library); lib_how: 0 the pair library was there, 1 compiled by this build, 2 waited for */      /* state: 0 queued for a worker, 1 being made, 2 made */
 static Pipe *g_pipes[1024];
 static void pkey_targets(PKey *k);
 static int pkey_targets_of(PKey *k, int ncol, const TargetRef *col, const TargetRef *depth);
@@ -384,7 +408,7 @@ static void vlay_load(void) {                      /* start-up, before pipes.bin
     while (fread(&r, sizeof r, 1, fp) == 1) {
         if (r.magic != VLAY_MAGIC || r.l.nb > 17 || r.l.na > 16) { bad = 1; break; }
         LONG before = g_nvlay;
-        vlay_add(&r.l, fnv(0xcbf29ce484222325ULL, &r.l, sizeof r.l), 0);
+        vlay_add(&r.l, fast_hash64(0xcbf29ce484222325ULL, &r.l, sizeof r.l), 0);
         if (g_nvlay != before + 1) { bad = 1; break; }      /* a layout twice (not written by us): the numbers after it would move */
         good = ftell(fp);
     }
@@ -406,14 +430,15 @@ static uint32_t vlay_number(const VkVertexInputBindingDescription2EXT *bd, uint3
     l.nb = nb; l.na = na;
     for (uint32_t i = 0; i < nb; i++) { l.b[i].stride = bd[i].stride; l.b[i].divisor = bd[i].inputRate == VK_VERTEX_INPUT_RATE_INSTANCE ? bd[i].divisor : 0; }
     for (uint32_t i = 0; i < na; i++) { l.a[i].location = ad[i].location; l.a[i].binding = ad[i].binding; l.a[i].format = (uint32_t)ad[i].format; l.a[i].offset = ad[i].offset; }
-    static _Thread_local VLay last;
-    static _Thread_local uint32_t last_n;
-    if (last_n && !memcmp(&last, &l, sizeof l)) return last_n;
+    static _Thread_local struct { uint64_t h; uint32_t n; VLay l; } l1[64];
+    uint64_t h = fast_hash64(0xcbf29ce484222325ULL, &l, sizeof l);
+    unsigned slot = (unsigned)h & 63u;
+    if (l1[slot].n && l1[slot].h == h && !memcmp(&l1[slot].l, &l, sizeof l)) return l1[slot].n;
     EnterCriticalSection(&g_vlay_lock);
-    uint32_t n = vlay_add(&l, fnv(0xcbf29ce484222325ULL, &l, sizeof l), 1);
+    uint32_t n = vlay_add(&l, h, 1);
     g_vlay_lookups++;
     LeaveCriticalSection(&g_vlay_lock);
-    last = l; last_n = n;
+    l1[slot].h = h; l1[slot].n = n; l1[slot].l = l;
     return n;
 }
 /* The vertex input state of a pipeline of layout n (pipe_build, without the extension). */
@@ -446,9 +471,21 @@ static VkBlendFactor blend_factor(unsigned f) {
     return VK_BLEND_FACTOR_ONE;
 }
 static VkBlendOp blend_op(unsigned e) { static const uint8_t m[6] = {VK_BLEND_OP_ADD, VK_BLEND_OP_ADD, VK_BLEND_OP_SUBTRACT, VK_BLEND_OP_REVERSE_SUBTRACT, VK_BLEND_OP_MIN, VK_BLEND_OP_MAX}; return (VkBlendOp)m[e < 6 ? e : 1]; }
-static void layout_bindings(VStage *v, int s, VkDescriptorSetLayoutBinding *b0, int *n0, VkDescriptorSetLayoutBinding *b1, int *n1) {
+static int dyn_ubo_on(void) {
+    static int on = -1;
+    if (on < 0) on = !(getenv("SSBU_VK_DYNUBO") && !atoi(getenv("SSBU_VK_DYNUBO")));
+    return on;
+}
+static int stage_pair_uses_dyn0(const VStage *vs, const VStage *fs) {
+    if (!dyn_ubo_on()) return 0;
+    if ((vs->ssbos & 0xffffU) || (fs && (fs->ssbos & 0xffffU))) return 0;
+    uint32_t ncb = (uint32_t)__builtin_popcount(vs->cbufs & 0x3fffeU) + (fs ? (uint32_t)__builtin_popcount(fs->cbufs & 0x3fffeU) : 0u);
+    if (D.has_push && ncb <= 32) return 0;
+    return ncb > 0 && ncb <= V.props.limits.maxDescriptorSetUniformBuffersDynamic;
+}
+static void layout_bindings(VStage *v, int s, VkDescriptorType ubo_type, VkDescriptorSetLayoutBinding *b0, int *n0, VkDescriptorSetLayoutBinding *b1, int *n1) {
     VkFlags sf = s ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT;
-    for (unsigned n = 1; n < 18; n++) if (v->cbufs >> n & 1) { VkDescriptorSetLayoutBinding b = {40u * (unsigned)s + n, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, sf, NULL}; b0[(*n0)++] = b; }
+    for (unsigned n = 1; n < 18; n++) if (v->cbufs >> n & 1) { VkDescriptorSetLayoutBinding b = {40u * (unsigned)s + n, ubo_type, 1, sf, NULL}; b0[(*n0)++] = b; }
     for (unsigned k = 0; k < 16; k++) if (v->ssbos >> k & 1) { VkDescriptorSetLayoutBinding b = {40u * (unsigned)s + 20 + k, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, sf, NULL}; b0[(*n0)++] = b; }
     for (int i = 0; i < v->nsmp; i++) { VkDescriptorSetLayoutBinding b = {v->smp[i].binding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, sf, NULL}; b1[(*n1)++] = b; }
 }
@@ -468,7 +505,7 @@ static Pipe *pipe_new(const PKey *k, VStage *vs, VStage *fs, uint64_t h, int sta
  * library (three of them): both hold no shader and are made in microseconds. A draw LINKS the three (no compilation).
  * Not covered: a pair nobody announced (a fragment stage bound with the vertex stage of another program): its pair
  * library is compiled at the draw as the whole pipeline was before (counted: "pair library compiled at a draw"). */
-typedef struct PairLib { VStage *vs, *fs; uint8_t samples, sshade; volatile LONG state; VkPipeline lib; VkPipelineLayout layout; VkDescriptorSetLayout dl[2]; int nb[2], push0; struct PairLib *next; } PairLib;
+typedef struct PairLib { VStage *vs, *fs; uint8_t samples, sshade, dyn0; volatile LONG state; VkPipeline lib; VkPipelineLayout layout; VkDescriptorSetLayout dl[2]; int nb[2], push0; struct PairLib *next; } PairLib;
 static PairLib *g_plib[1024];
 static CRITICAL_SECTION g_gpl_lock;
 static volatile LONG g_in_fight;
@@ -545,7 +582,7 @@ static void fail_note(const char *what, const VStage *vs, const VStage *fs, int 
     printf("nvn_vk: THE DRIVER REFUSED %s: %s (%s code %016llx, variant %016llx = cache\\vk\\stage\\%d_%016llx.st%s, key %x %x %x %x, forced outputs %x%s%s",
            what, vk_result_name(r), vs && vs->stage == 1 ? "fragment" : "vertex", vs ? (unsigned long long)vs->hb : 0ull, vs ? (unsigned long long)vs->h : 0ull, vs ? vs->stage : 0, vs ? (unsigned long long)vs->h : 0ull, spv,
            vs ? vs->key[0] : 0, vs ? vs->key[1] : 0, vs ? vs->key[2] : 0, vs ? vs->key[3] : 0, vs ? vs->fo : 0, alone ? ", drawn without a fragment stage" : "", fs ? "" : ")");
-    if (fs) printf("; fragment code %016llx, variant %016llx)", (unsigned long long)fs->hb, (unsigned long long)fs->h);
+    if (fs) printf("; fragment code %016llx, variant %016llx [vs in=%x out=%x cb=%x sb=%x smp=%d | fs in=%x out=%x cb=%x sb=%x smp=%d])", (unsigned long long)fs->hb, (unsigned long long)fs->h, vs ? vs->in_attr : 0, vs ? vs->out_attr : 0, vs ? vs->cbufs : 0, vs ? vs->ssbos : 0, vs ? vs->nsmp : 0, fs->in_attr, fs->out_attr, fs->cbufs, fs->ssbos, fs->nsmp);
     printf(": %s\n", then);
     fflush(stdout);
 }
@@ -563,12 +600,14 @@ static PairLib *pairlib_ensure(VStage *vs, VStage *fs, int samples, int sshade, 
     if (!mine) { if (*how == 2) { InterlockedIncrement64(&g_gpl_wait); InterlockedAdd64(&g_gpl_wait_tk, tk() - t0); } return l; }
     *how = 1;
     VkDescriptorSetLayoutBinding b0[80], b1[140];
-    layout_bindings(vs, 0, b0, &l->nb[0], b1, &l->nb[1]);
-    if (fs) layout_bindings(fs, 1, b0, &l->nb[0], b1, &l->nb[1]);
+    l->dyn0 = (uint8_t)stage_pair_uses_dyn0(vs, fs);
+    VkDescriptorType utype = l->dyn0 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    layout_bindings(vs, 0, utype, b0, &l->nb[0], b1, &l->nb[1]);
+    if (fs) layout_bindings(fs, 1, utype, b0, &l->nb[0], b1, &l->nb[1]);
     for (int i = 0; i < 2; i++) {
         VkDescriptorSetLayoutCreateInfo li = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
         li.bindingCount = (uint32_t)l->nb[i]; li.pBindings = i ? b1 : b0;
-        if (i == 0 && D.has_push && l->nb[0] <= 32) { li.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR; l->push0 = 1; }
+        if (i == 0 && D.has_push && l->nb[0] <= 32) { li.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR; l->push0 = 1; l->dyn0 = 0; }
         VKC(vkCreateDescriptorSetLayout(V.device, &li, NULL, &l->dl[i]));
     }
     VkPushConstantRange pc = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16};
@@ -692,7 +731,7 @@ static void gpl_universal(void) {
         int n0 = 0, n1 = 0;
         for (unsigned s = 0; s < 2; s++) {
             VkFlags sf = s ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT;
-            for (unsigned n = 1; n < 18; n++) { VkDescriptorSetLayoutBinding b = {40u * s + n, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, sf, NULL}; b0[n0++] = b; }
+            for (unsigned n = 1; n < 18; n++) { VkDescriptorSetLayoutBinding b = {40u * s + n, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, sf, NULL}; b0[n0++] = b; }
             for (unsigned k = 0; k < 16; k++) { VkDescriptorSetLayoutBinding b = {40u * s + 20 + k, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, sf, NULL}; b0[n0++] = b; }
             for (unsigned u = 0; u < 32; u++) { VkDescriptorSetLayoutBinding b = {40u * s + u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, sf, NULL}; b1[n1++] = b; b.binding += 240; b1[n1++] = b; }
         }
@@ -867,7 +906,7 @@ static double pipe_build(Pipe *p) {
         VkResult r = vkCreateGraphicsPipelines(V.device, g_pcache, 1, &gi, NULL, &p->p);
         if (r != VK_SUCCESS) { p->p = VK_NULL_HANDLE; fail_note("A LINK OF LIBRARIES", vs, fs, 0, r, "this pipeline is made whole instead"); goto whole; }
         LONG64 dt = tk() - t1;
-        p->layout = l->layout; p->dl[0] = l->dl[0]; p->dl[1] = l->dl[1]; p->nb[0] = l->nb[0]; p->nb[1] = l->nb[1]; p->push0 = l->push0; p->libbed = 1; p->lib_how = (uint8_t)how;
+        p->layout = l->layout; p->dl[0] = l->dl[0]; p->dl[1] = l->dl[1]; p->nb[0] = l->nb[0]; p->nb[1] = l->nb[1]; p->push0 = l->push0; p->dyn0 = l->dyn0; p->libbed = 1; p->lib_how = (uint8_t)how;
         InterlockedIncrement64(&R.pipelines);
         if (GetCurrentThreadId() == g_render_tid) { g_gpl_dlink++; g_gpl_dlink_tk += dt; if (dt > g_gpl_dlink_max) g_gpl_dlink_max = dt; if (g_in_fight) g_gpl_dlink_fight++; }
         else { InterlockedIncrement64(&g_gpl_link); InterlockedAdd64(&g_gpl_link_tk, dt); }
@@ -879,12 +918,14 @@ static double pipe_build(Pipe *p) {
     }
 whole:;
     VkDescriptorSetLayoutBinding b0[80], b1[140];
-    layout_bindings(vs, 0, b0, &p->nb[0], b1, &p->nb[1]);
-    if (fs) layout_bindings(fs, 1, b0, &p->nb[0], b1, &p->nb[1]);
+    p->dyn0 = (uint8_t)stage_pair_uses_dyn0(vs, fs);
+    VkDescriptorType utype = p->dyn0 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    layout_bindings(vs, 0, utype, b0, &p->nb[0], b1, &p->nb[1]);
+    if (fs) layout_bindings(fs, 1, utype, b0, &p->nb[0], b1, &p->nb[1]);
     for (int i = 0; i < 2; i++) {
         VkDescriptorSetLayoutCreateInfo li = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
         li.bindingCount = (uint32_t)p->nb[i]; li.pBindings = i ? b1 : b0;
-        if (i == 0 && D.has_push && p->nb[0] <= 32) { li.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR; p->push0 = 1; }      /* 32: the smallest maxPushDescriptors a device may have */
+        if (i == 0 && D.has_push && p->nb[0] <= 32) { li.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR; p->push0 = 1; p->dyn0 = 0; }      /* 32: the smallest maxPushDescriptors a device may have */
         VKC(vkCreateDescriptorSetLayout(V.device, &li, NULL, &p->dl[i]));
     }
     VkPushConstantRange pc = {VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16};
@@ -898,13 +939,15 @@ whole:;
     st[0].stage = VK_SHADER_STAGE_VERTEX_BIT; st[0].module = vs->mod; st[0].pName = "main";
     st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; st[1].module = fs ? fs->mod : NULL; st[1].pName = "main";
     VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
-    ia.topology = k->topo_class == 0 ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST : k->topo_class == 1 ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    ia.topology = !D.has_eds1 ? (VkPrimitiveTopology)k->prim_topo : k->topo_class == 0 ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST : k->topo_class == 1 ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    if (!D.has_eds1) ia.primitiveRestartEnable = k->restart;
     VkPipelineViewportStateCreateInfo vp = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
     vp.viewportCount = 1; vp.scissorCount = 1;
     VkPipelineRasterizationProvokingVertexStateCreateInfoEXT pv = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT};
     pv.provokingVertexMode = VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
     VkPipelineRasterizationStateCreateInfo rs = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
     rs.polygonMode = D.has_eds3 ? VK_POLYGON_MODE_FILL : k->poly == 0 ? VK_POLYGON_MODE_POINT : k->poly == 1 ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL; rs.depthClampEnable = k->dclamp; rs.lineWidth = 1.0f;
+    if (!D.has_eds1) { rs.cullMode = k->cull; rs.frontFace = (VkFrontFace)k->ff; rs.depthBiasEnable = k->dbe; rs.rasterizerDiscardEnable = k->rd; }
     if (D.has_pv) rs.pNext = &pv;
     VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
     VkSampleMask smask = D.has_eds3 ? 0xffffffffu : k->sample_mask;
@@ -912,6 +955,21 @@ whole:;
     if (k->sshade == 1 && D.f2.features.sampleRateShading) { ms.sampleShadingEnable = VK_TRUE; ms.minSampleShading = 1.0f; }
     VkPipelineDepthStencilStateCreateInfo ds = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
     ds.maxDepthBounds = 1.0f;
+    if (!D.has_eds1) {
+        uint64_t d = k->ds_state;
+        unsigned df = (unsigned)(d >> 4) & 15;
+        static const uint8_t sop_lut[9] = {VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_ZERO, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_INCREMENT_AND_CLAMP, VK_STENCIL_OP_DECREMENT_AND_CLAMP, VK_STENCIL_OP_INVERT, VK_STENCIL_OP_INCREMENT_AND_WRAP, VK_STENCIL_OP_DECREMENT_AND_WRAP};
+#define SOP(sh) ((VkStencilOp)sop_lut[((d >> (sh)) & 15) < 9 ? ((d >> (sh)) & 15) : 1])
+#define SFN(sh) ((VkCompareOp)((((d >> (sh)) & 15) >= 1 && ((d >> (sh)) & 15) <= 8) ? ((d >> (sh)) & 15) - 1 : 7))
+        ds.depthTestEnable = (uint32_t)(d & 1);
+        ds.depthWriteEnable = (uint32_t)((d >> 1) & 1);
+        ds.depthCompareOp = (VkCompareOp)(df >= 1 && df <= 8 ? df - 1 : 7);
+        ds.stencilTestEnable = (uint32_t)((d >> 2) & 1);
+        ds.front.failOp = SOP(16); ds.front.passOp = SOP(24); ds.front.depthFailOp = SOP(20); ds.front.compareOp = SFN(8);
+        ds.back.failOp = SOP(28); ds.back.passOp = SOP(36); ds.back.depthFailOp = SOP(32); ds.back.compareOp = SFN(12);
+#undef SOP
+#undef SFN
+    }
     VkPipelineColorBlendAttachmentState ba[8];
     memset(ba, 0, sizeof ba);
     for (int i = 0; i < k->ncolor; i++) {
@@ -926,8 +984,9 @@ whole:;
     VkDynamicState dyn[32] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_LINE_WIDTH, VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,
         VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_CULL_MODE, VK_DYNAMIC_STATE_FRONT_FACE, VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY, VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE,
         VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP, VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE, VK_DYNAMIC_STATE_STENCIL_OP, VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE, VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE,
-        VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE, VK_DYNAMIC_STATE_VERTEX_INPUT_EXT};
-    uint32_t ndyn = D.has_vids ? 20 : 19;          /* finding 116: without the extension the vertex input is in the pipeline (the last entry is left out) */
+        VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE};
+    uint32_t ndyn = D.has_eds1 ? 19 : 8;
+    if (D.has_vids) dyn[ndyn++] = VK_DYNAMIC_STATE_VERTEX_INPUT_EXT;      /* finding 116: without the extension the vertex input is in the pipeline */
     if (D.has_eds3) {
         dyn[ndyn++] = VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT; dyn[ndyn++] = VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT; dyn[ndyn++] = VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT; dyn[ndyn++] = VK_DYNAMIC_STATE_POLYGON_MODE_EXT;
         dyn[ndyn++] = VK_DYNAMIC_STATE_ALPHA_TO_COVERAGE_ENABLE_EXT; dyn[ndyn++] = VK_DYNAMIC_STATE_SAMPLE_MASK_EXT;
@@ -948,7 +1007,9 @@ whole:;
     if (fmt_aspect((VkFormat)k->dfmt) & VK_IMAGE_ASPECT_DEPTH_BIT) ri.depthAttachmentFormat = (VkFormat)k->dfmt;
     if (k->dfmt && (fmt_aspect((VkFormat)k->dfmt) & VK_IMAGE_ASPECT_STENCIL_BIT)) ri.stencilAttachmentFormat = (VkFormat)k->dfmt;
     VkGraphicsPipelineCreateInfo gi = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
-    gi.pNext = &ri; gi.stageCount = fs ? 2 : 1; gi.pStages = st; gi.pInputAssemblyState = &ia; gi.pViewportState = &vp; gi.pRasterizationState = &rs; gi.pMultisampleState = &ms;
+    if (D.has_dyn_render) gi.pNext = &ri;
+    else gi.renderPass = vk11_render_pass(k->ncolor, k->cfmt, k->dfmt, k->samples);
+    gi.stageCount = fs ? 2 : 1; gi.pStages = st; gi.pInputAssemblyState = &ia; gi.pViewportState = &vp; gi.pRasterizationState = &rs; gi.pMultisampleState = &ms;
     gi.pDepthStencilState = &ds; gi.pColorBlendState = &cb; gi.pDynamicState = &dy; gi.layout = p->layout;
     if (!D.has_vids) gi.pVertexInputState = &vi;
     static volatile LONG nfail;
@@ -959,6 +1020,7 @@ whole:;
         fail_note("A WHOLE PIPELINE", vs, fs, !fs, r, "the draws with it are left out");
     }
     InterlockedIncrement64(&R.pipelines);
+    if (r == VK_SUCCESS) pc_dirty_time(t0);
     EnterCriticalSection(&g_sh_lock);
     p->state = 2;
     WakeAllConditionVariable(&g_sh_cv);
@@ -1006,7 +1068,7 @@ static int sig_note(const PKey *k, int *idx) {     /* g_sh_lock held: the index 
 static void cont_learn(PairRec *pr);
 static void gpl_shared_vs(VStage *vs);
 /* ---- the job queue of the workers */
-typedef struct Job { struct Job *next; int kind, sshade, cont, has[3], prep; /* prep (session 10): a variation of the preparation (queue g_pq) */ Pipe *pipe; VStage *lvs, *lfs; /* kind 5 (session 9): the pair library of these two stages */ PKey k; uint32_t key0[4], key1[4]; SSrc src[3]; uint64_t cbase, csize, cobase; /* kind 4 (session 7): a copy of a container to walk, its size, the address it was copied from */ uint8_t data[1]; } Job;      /* kind: 0 a program handed over, 1 one pipeline, 2 the stages and the pipeline of a draw the look-ahead met */
+typedef struct Job { struct Job *next; int kind, sshade, cont, has[3], prep; /* prep (session 10): a variation of the preparation (queue g_pq) */ uint8_t fs_fo; Pipe *pipe; VStage *lvs, *lfs; /* kind 5 (session 9): the pair library of these two stages */ PKey k; uint32_t key0[4], key1[4]; SSrc src[3]; uint64_t cbase, csize, cobase; /* kind 4 (session 7): a copy of a container to walk, its size, the address it was copied from */ uint8_t data[1]; } Job;      /* kind: 0 a program handed over, 1 one pipeline, 2 the stages and the pipeline of a draw the look-ahead met */
 static Job *g_jq_head, *g_jq_tail, *g_bq_head, *g_bq_tail;      /* g_bq: the background queue (container scan, session 6): taken only when g_jq is empty */
 static LONG64 g_jq_queued, g_jq_done, g_bq_queued, g_bq_done;
 /* Session 10, the PREPARATION queue: every variation of every container of the game's data (prep_main, end of this file).
@@ -1098,11 +1160,12 @@ static void predict_pair(PairRec *pr, int i) {
 }
 /* Render thread, at a draw: the pipeline of the key; made here, or waited for, when it is not ready (the frame is late). */
 static Pipe *pipe_get(const PKey *k, VStage *vs, VStage *fs) {
-    /* [Recomps#1] finding 93: the pipeline of the draw before, when the key is the same and it is made and used: what the
-     * lookup below returns then, without the byte-wise hash of the key and the lock (render thread only; pipelines live
-     * until shutdown) */
-    static Pipe *last;
-    if (last && last->state == 2 && last->used && !memcmp(&last->k, k, sizeof *k)) return last;
+    /* Render-thread lock-free 256-entry L1 cache (pipelines live until shutdown): skips both
+     * byte-wise FNV and g_sh_lock for ~99% of draws. */
+    static Pipe *g_pipe_l1[256];
+    uint64_t h1 = fast_hash64(0xcbf29ce484222325ULL, k, sizeof *k);
+    Pipe *lp = g_pipe_l1[h1 & 255u];
+    if (lp && lp->state == 2 && lp->used && !memcmp(&lp->k, k, sizeof *k)) return lp;
     uint64_t h = fnv(0xcbf29ce484222325ULL, k, sizeof *k);
     int mine = 0, waited = 0;
     LONG64 t0 = 0;
@@ -1156,7 +1219,7 @@ static Pipe *pipe_get(const PKey *k, VStage *vs, VStage *fs) {
         if (p->predicted && !mine) g_pred_used++;
         if (!p->recorded) { piperec_append(k, vs, fs, 0); p->recorded = 1; }
     }
-    last = p;
+    if (p && p->state == 2 && p->used) g_pipe_l1[h1 & 255u] = p;
     return p;
 }
 /* Any thread: the compute pipeline of a stage. Returns 1 when this call made it, 2 when it waited for another thread, 0 when it was there. */
@@ -1206,10 +1269,10 @@ static VStage *pw_stage(int s, uint64_t vh) {      /* g_sh_lock held: a variant 
 }
 /* A worker that is about to make a vertex stage gives the fragment stage of the same program to another worker first
  * (kind 3), so that a program created in the middle of a fight costs the longer of the two stages, not their sum. */
-static void spawn_stage(const SSrc *src, const uint32_t *key) {
+static void spawn_stage(const SSrc *src, const uint32_t *key, uint32_t fo) {
     Job *j = calloc(1, sizeof *j + (size_t)src->code_len + src->cdata_size + 16);
     uint8_t *d = j->data;
-    j->kind = 3; memcpy(j->key1, key, 16);
+    j->kind = 3; j->fs_fo = (uint8_t)fo; memcpy(j->key1, key, 16);
     job_copy_src(j, &d, 1, src);
     EnterCriticalSection(&g_sh_lock);
     job_push_front(j);
@@ -1266,8 +1329,19 @@ static void spawn_stage_fo(const SSrc *src, const uint32_t *key) {      /* as sp
 static LONG64 g_bar_n, g_bar_tk, g_bar_max, g_bar_timeout;
 static void m4_barrier(LONG64 frame, LONG64 draws) {
     static int on = -1;
+#ifdef __ANDROID__
+    if (on < 0) { const char *e = getenv("SSBU_VK_BARRIER"); on = e ? atoi(e) != 0 : 1; }
+    if (!on || !g_pw_nthread) return;
+    if (draws > 60) {
+        if (g_pc_dirty - g_pc_dirty_saved >= 16 && frame >= 300 && frame % 900 == 0) {
+            pcache_save_at(1, 0);
+        }
+        return;
+    }
+#else
     if (on < 0) { const char *e = getenv("SSBU_VK_BARRIER"); on = e ? atoi(e) != 0 : D.has_gpl; }
     if (!on || draws > 60 || !g_pw_nthread) return;
+#endif
     int save = 0;
     EnterCriticalSection(&g_sh_lock);
     if (g_jq_queued != g_jq_done || g_bq_queued != g_bq_done) {
@@ -1297,6 +1371,12 @@ static void m4_barrier(LONG64 frame, LONG64 draws) {
         else if (dt * 10 > fq.QuadPart) printf("nvn_vk_barrier: frame %lld (a loading screen: %lld draws) was held %.0f ms until the workers had finished every queued stage and pipeline\n", (long long)frame, (long long)draws, (double)dt * 1000.0 / (double)fq.QuadPart);
         save = g_pcsave_want && frame >= 300 && !fight_recent();
     }
+#ifdef __ANDROID__
+    if (!save && g_pc_dirty - g_pc_dirty_saved >= 4 && frame >= 60) {
+        InterlockedExchange(&g_pcsave_want, 1);
+        save = 1;
+    }
+#endif
     LeaveCriticalSection(&g_sh_lock);
     /* session 12: the one place where the live pipeline cache is read out while the game runs: this thread, in a loading screen it holds anyway */
     if (save && InterlockedExchange(&g_pcsave_want, 0)) pcache_save_at(1, 1);
@@ -1338,7 +1418,7 @@ static void job_prog(Job *j) {
         if (nf == 1 && !g_pix_announced[files[0]]) pix_announce(files[0], 1);
         else if (nf > 1) InterlockedIncrement64(&g_pix_ambiguous);
     }
-    if (j->has[0] && j->has[1] && !j->prep) spawn_stage(&j->src[1], zero);      /* the preparation puts nothing on the foreground queue */
+    if (j->has[0] && j->has[1] && !j->prep) spawn_stage(&j->src[1], zero, 0);      /* the preparation puts nothing on the foreground queue */
     if (j->has[2]) {
         VStage *c = stage_ensure(&j->src[2], ssrc_hb(&j->src[2]), zero, 0, &how);
         if (how == 1) InterlockedIncrement64(&g_w_stages);
@@ -1382,11 +1462,11 @@ static void job_prog(Job *j) {
 static void job_draw(Job *j) {                     /* a draw the look-ahead met whose stages were not all made yet */
     int how;
     VStage *fs = NULL;
-    if (j->has[1]) spawn_stage(&j->src[1], j->key1);
+    if (j->has[1]) spawn_stage(&j->src[1], j->key1, j->fs_fo);
     uint64_t hv = ssrc_hb(&j->src[0]);
     VStage *vs = stage_ensure(&j->src[0], hv, j->key0, 0, &how);
     if (how == 1) InterlockedIncrement64(&g_w_stages);
-    if (j->has[1]) { fs = stage_ensure(&j->src[1], ssrc_hb(&j->src[1]), j->key1, 0, &how); if (how == 1) InterlockedIncrement64(&g_w_stages); if (!fs->ok) return; }
+    if (j->has[1]) { fs = stage_ensure(&j->src[1], ssrc_hb(&j->src[1]), j->key1, j->fs_fo, &how); if (how == 1) InterlockedIncrement64(&g_w_stages); if (!fs->ok) return; }
     if (!vs->ok) return;
     if (fs && (fs->in_attr & ~vs->out_attr)) { vs = stage_ensure(&j->src[0], hv, j->key0, fs->in_attr & ~vs->out_attr, &how); if (how == 1) InterlockedIncrement64(&g_w_stages); if (!vs->ok) return; }
     if (!D.has_eds3) return;                       /* the key holds blend state the look-ahead does not follow */
@@ -1545,6 +1625,9 @@ static void job_prep(Job *j) {
 }
 static DWORD WINAPI pw_main(void *arg) {
     (void)arg;
+#ifdef __ANDROID__
+    prctl(PR_SET_NAME, "B2_ShdWork", 0, 0, 0);
+#endif
     for (;;) {                                     /* 1. the keys of earlier runs */
         LONG i = InterlockedIncrement(&g_pw_next) - 1;
         if (i >= g_pw_n) break;
@@ -1565,7 +1648,15 @@ static DWORD WINAPI pw_main(void *arg) {
         LeaveCriticalSection(&g_sh_lock);
         if (!vs || (r->fs_h && !fs)) { InterlockedIncrement64(&g_pw_failed); continue; }      /* a stage record or SPIR-V file is gone: made when the game hands the program over, as on a first run */
         if (r->compute) { vs->cp_recorded = 1; if (compute_pipe_ensure(vs) == 1) InterlockedIncrement64(&g_pw_pipes); continue; }
-        if (p) { pipe_build(p); InterlockedIncrement64(&g_pw_pipes); }
+        if (p) {
+            pipe_build(p);
+            LONG64 np = InterlockedIncrement64(&g_pw_pipes);
+#ifdef __ANDROID__
+            if ((np & 255) == 0 && InterlockedExchange(&g_pcsave_want, 0)) pcache_save_at(2, 0);
+#else
+            (void)np;
+#endif
+        }
     }
     InterlockedExchange64(&g_pw_t1, tk());
     if (InterlockedDecrement(&g_pw_left) == 0) SetEvent(g_pw_gate);
@@ -1598,7 +1689,7 @@ static DWORD WINAPI pw_main(void *arg) {
         }
         if (j->kind == 0) { if (j->prep == 2) job_prep(j); else job_prog(j); }
         else if (j->kind == 2) job_draw(j);
-        else if (j->kind == 3) { int how; VStage *v = stage_ensure(&j->src[1], ssrc_hb(&j->src[1]), j->key1, 0, &how); if (how == 1) InterlockedIncrement64(&g_w_stages); if (v && v->ok && D.has_gpl && gpl_sep() && !g_offline && stage_fits_universal(v)) { int lh; stagelib_ensure(v, 0, &lh); } else if (j->cont == -7 && v && v->ok) gpl_fo_made(v); }
+        else if (j->kind == 3) { int how; VStage *v = stage_ensure(&j->src[1], ssrc_hb(&j->src[1]), j->key1, (uint32_t)j->fs_fo, &how); if (how == 1) InterlockedIncrement64(&g_w_stages); if (v && v->ok && D.has_gpl && gpl_sep() && !g_offline && stage_fits_universal(v)) { int lh; stagelib_ensure(v, 0, &lh); } else if (j->cont == -7 && v && v->ok) gpl_fo_made(v); }
         else if (j->kind == 5) { int lh; pairlib_ensure(j->lvs, j->lfs, 1, 0, &lh); }
         else if (j->kind == 6) gpl_optimise(j->pipe);
         else if (j->kind == 7) { int how, lh; VStage *v = stage_ensure(&j->src[1], ssrc_hb(&j->src[1]), j->key1, (uint32_t)j->sshade, &how); if (how == 1) InterlockedIncrement64(&g_w_stages); if (v && v->ok && D.has_gpl && gpl_sep() && stage_fits_universal(v)) stagelib_ensure(v, 0, &lh); }      /* the stage a skipped draw waits for */
@@ -1687,9 +1778,11 @@ void nvn_vk_program_set(void *prog) {
     /* session 6: outside a fight (no compute dispatch in the last frame) the caller is also held while the container scan
      * still has work: loading ends when everything the container holds is ready */
     int fr = fight_recent();
+    static int hold_on = -1;
+    if (hold_on < 0) hold_on = !(getenv("SSBU_VK_SETSH_HOLD") && !atoi(getenv("SSBU_VK_SETSH_HOLD")));
     /* session 7: in a fight the caller (the game's main thread) is not held at all: a draw that needs the program waits for it
      * on the render thread, a program not drawn in this frame costs nothing */
-    if (!fr && (g_jq_queued - g_jq_done > g_pw_nthread || g_bq_queued > g_bq_done)) {
+    if (hold_on && !fr && (g_jq_queued - g_jq_done > g_pw_nthread || g_bq_queued > g_bq_done)) {
         LONG64 t0 = tk();
         LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
         while ((g_jq_queued - g_jq_done > g_pw_nthread || g_bq_queued > g_bq_done) && tk() - t0 < 30 * fq.QuadPart) WD_SLEEP(&g_sh_cv, &g_sh_lock, 100);
@@ -1768,7 +1861,7 @@ static void prewarm_start(void) {
  * follows then finds them made, waits for the one being made, or makes a queued one itself: the work of a frame that needs
  * many new pipelines at once (the first frame of a fight) is spread over all cores instead of done one by one at the draws.
  * Not followed: integer texture formats (taken as bound now) and, without extended dynamic state 3, anything. */
-typedef struct { Prog *prog[2]; int ncol, nattr, sig_ok, attr_new; TargetRef col[8], depth; uint32_t vattr[32], ints, sints, sig_tag; uint8_t logic; PKey sig; uint32_t vstream[64], vbuf_on; } Scan;      /* vstream, vbuf_on (finding 116): {stride, divisor} per stream, streams with a buffer */
+typedef struct { Prog *prog[2]; int ncol, nattr, sig_ok, attr_new; TargetRef col[8], depth; uint32_t vattr[32], ints, sints, sig_tag; uint8_t logic, alpha_func; PKey sig; uint32_t vstream[64], vbuf_on; } Scan;      /* vstream, vbuf_on (finding 116): {stride, divisor} per stream, streams with a buffer */
 static uint64_t g_scan_seen[8192];
 static void scan_sig(Scan *s) {
     memset(&s->sig, 0, sizeof s->sig);
@@ -1777,7 +1870,7 @@ static void scan_sig(Scan *s) {
 }
 static void scan_begin(Scan *s) {
     s->prog[0] = R.prog[0]; s->prog[1] = R.prog[1]; s->ncol = R.ncol; memcpy(s->col, R.col, sizeof s->col); s->depth = R.depth;
-    s->nattr = R.nattr; memcpy(s->vattr, R.vattr, sizeof s->vattr); s->attr_new = 1; s->logic = R.logic;
+    s->nattr = R.nattr; memcpy(s->vattr, R.vattr, sizeof s->vattr); s->attr_new = 1; s->logic = R.logic; s->alpha_func = (uint8_t)R.alpha_func;
     memcpy(s->vstream, R.vstream, sizeof s->vstream); s->vbuf_on = 0;
     for (int i = 0; i < 32; i++) if (R.vbuf[i].addr && R.vbuf[i].size) s->vbuf_on |= 1u << i;
     scan_sig(s);
@@ -1795,7 +1888,8 @@ static void scan_draw(Scan *s, unsigned prim) {
             if (nf == 0x6A) { s->ints |= 1u << i; s->sints |= 1u << i; }
         }
     }
-    uint64_t w[6] = {(uint64_t)(uintptr_t)p0->st[0].code ^ ((uint64_t)p0->serial << 44), p1 ? (uint64_t)(uintptr_t)p1->st[1].code ^ ((uint64_t)p1->serial << 44) : 0, s->sig_tag, tclass[prim] | (uint64_t)s->logic << 8 | (uint64_t)(p1 ? p1->sample_shading & 1 : 0) << 16,
+    uint32_t fs_fo = (s->alpha_func >= 1 && s->alpha_func <= 7) ? 1u : 0u;
+    uint64_t w[6] = {(uint64_t)(uintptr_t)p0->st[0].code ^ ((uint64_t)p0->serial << 44), p1 ? (uint64_t)(uintptr_t)p1->st[1].code ^ ((uint64_t)p1->serial << 44) : 0, s->sig_tag, tclass[prim] | (uint64_t)s->logic << 8 | (uint64_t)(p1 ? p1->sample_shading & 1 : 0) << 16 | (uint64_t)fs_fo << 24,
                      (uint64_t)s->ints << 32 | s->sints, (uint64_t)R.tex_int[0] << 32 | R.tex_int[1]};
     uint64_t tag = fnv(0xcbf29ce484222325ULL, w, sizeof w) | 1;
     uint32_t vl = 0;
@@ -1814,7 +1908,7 @@ static void scan_draw(Scan *s, unsigned prim) {
     g_scan_seen[slot] = tag;
     uint32_t key0[4] = {s->ints, s->sints, R.tex_int[0], R.tex_sint[0]}, key1[4] = {0, 0, R.tex_int[1], R.tex_sint[1]};
     VStage *vs = p0->st[0].vk, *fs = p1 ? p1->st[1].vk : NULL;
-    int fs_made = !p1 || (fs && fs->state == 2 && fs->fo == 0 && key_fits(1, key1, fs->key, fs->dep, fs->tex_units));
+    int fs_made = !p1 || (fs && fs->state == 2 && fs->fo == fs_fo && key_fits(1, key1, fs->key, fs->dep, fs->tex_units));
     int vs_made = fs_made && vs && vs->state == 2 && key_fits(0, key0, vs->key, vs->dep, vs->tex_units) && vs->fo == (fs && fs->ok ? fs->in_attr & ~(vs->out_attr & ~vs->fo) : 0);
     PKey k = s->sig;
     k.topo_class = tclass[prim]; k.logic = s->logic; k.sshade = p1 ? (uint8_t)p1->sample_shading : 0;
@@ -1839,7 +1933,7 @@ static void scan_draw(Scan *s, unsigned prim) {
     int has_f = p1 && ssrc_of(&b, p1, 1);
     Job *j = calloc(1, sizeof *j + (size_t)a.code_len + a.cdata_size + 16 + (has_f ? (size_t)b.code_len + b.cdata_size + 16 : 0));
     uint8_t *d = j->data;
-    j->kind = 2; j->k = k; memcpy(j->key0, key0, 16); memcpy(j->key1, key1, 16);
+    j->kind = 2; j->fs_fo = (uint8_t)fs_fo; j->k = k; memcpy(j->key0, key0, 16); memcpy(j->key1, key1, 16);
     job_copy_src(j, &d, 0, &a);
     if (has_f) job_copy_src(j, &d, 1, &b);
     EnterCriticalSection(&g_sh_lock);
@@ -1869,7 +1963,7 @@ static void scan_list(uint64_t handle, int depth, Scan *s) {
         case OP_VATTR: s->nattr = (int)a[0] < 32 ? (int)a[0] : 32; memcpy(s->vattr, BLOB(m), (size_t)s->nattr * 4); s->attr_new = 1; break;
         case OP_VBUF: for (int i = 0; i < (int)a[1] && (int)a[0] + i < 32; i++) { uint64_t r2[2]; memcpy(r2, BLOB(m) + i * 16, 16); if (r2[0] && r2[1]) s->vbuf_on |= 1u << (a[0] + i); else s->vbuf_on &= ~(1u << (a[0] + i)); } break;
         case OP_VSTREAM: for (int i = 0; i < (int)a[0] && i < 32; i++) memcpy(&s->vstream[i * 2], BLOB(m) + i * 8, 8); break;
-        case OP_COLOR: s->logic = ((const uint8_t *)&a[0])[1]; break;
+        case OP_COLOR: s->logic = ((const uint8_t *)&a[0])[1]; s->alpha_func = ((const uint8_t *)&a[0])[2]; break;
         case OP_DRAW_ARRAYS: case OP_DRAW_ELEMENTS: scan_draw(s, (unsigned)a[0]); break;
         case OP_CALL: for (int i = 0; i < (int)a[0]; i++) { uint64_t h; memcpy(&h, BLOB(m) + i * 8, 8); if (depth < 8) scan_list(h, depth + 1, s); } break;
         default: break;
@@ -1887,6 +1981,9 @@ static void prewarm_wait(void) {                   /* render thread, before its 
            (long long)g_pw_pipes, g_pw_n, (long long)g_pw_stages, (long long)g_pw_failed, (double)(g_pw_t1 - g_pw_t0) * 1000.0 / (double)fq.QuadPart, g_pw_nthread, (double)(tk() - t0) * 1000.0 / (double)fq.QuadPart);
     fflush(stdout);
     free(g_pw_rec); g_pw_rec = NULL;
+#ifdef __ANDROID__
+    if (g_pc_dirty > g_pc_dirty_saved) pcache_save_at(1, 0);
+#endif
 }
 #define printf rpt_printf                  /* [Recomps#1] to the #undef after m4_report: its lines in one write (hostrt.c rpt_begin) */
 static void m4_report(void) {

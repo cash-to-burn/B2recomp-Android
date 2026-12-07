@@ -139,7 +139,11 @@ extern char **__argv;
 #define InterlockedCompareExchange64 InterlockedCompareExchange
 #define InterlockedCompareExchangePointer InterlockedCompareExchange
 #define MemoryBarrier() __atomic_thread_fence(__ATOMIC_SEQ_CST)
+#if defined(__aarch64__)
+#define YieldProcessor() __asm__ __volatile__("yield" ::: "memory")
+#else
 #define YieldProcessor() __builtin_ia32_pause()
+#endif
 #define _ReadWriteBarrier() __atomic_signal_fence(__ATOMIC_SEQ_CST)
 
 /* ---- time */
@@ -583,6 +587,11 @@ static inline MMRESULT timeEndPeriod(UINT ms) { (void)ms; return TIMERR_NOERROR;
 #define VK_RCONTROL 0xA3
 #define VK_LMENU 0xA4
 #define VK_RMENU 0xA5
+
+const char *vk_custom_driver_path(void);
+int vk_custom_driver_is_active(void);
+void vk_custom_driver_set_instance(void *inst);
+void vk_custom_driver_fallback(const char *reason);
 
 #ifdef __cplusplus
 }

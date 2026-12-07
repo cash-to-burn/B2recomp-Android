@@ -135,6 +135,9 @@ typedef void nvn_front_put_fn(Tex *t, int level, int layer, int w, int h, int d,
 int nvn_front_tex_read(Tex *t, int decode, nvn_front_put_fn *put);
 /* Texture pool / sampler pool lookup of an NVN texture handle: returns bit 0 = live texture (*t, *v), bit 1 = sampler (*p). */
 int nvn_front_handle(TexPool *tp, SamplerPool *sp, uint64_t nh, Tex **t, View *v, SamplerParams *p);
+uint64_t nvn_front_pool_ver(void);
+uint32_t nvn_front_serial(void);
+int nvn_front_dw_waiters(void);
 /* Present bookkeeping shared by the back ends: counts the frame, prints the frame-rate line, feeds the scripted input,
  * collects old command lists. Returns the number of the frame just presented. */
 long long nvn_front_frame_end(long long draws, long long skipped, long long clears);

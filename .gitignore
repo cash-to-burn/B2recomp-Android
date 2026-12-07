@@ -71,9 +71,15 @@
 !/scripts/package/licenses/*.txt
 !/scripts/package/B2recomp.sh
 !/scripts/package/linux_deps.sh
+!/scripts/package/android_deps.sh
 !/scripts/package/linux_tk.sh
 !/scripts/package/README-linux.txt
 !/scripts/build_runtime_linux.py
+!/scripts/build_runtime_android.py
+!/scripts/build_apk.py
+!/android/AndroidManifest.xml
+!/android/java/org/b2recomp/app/B2recompActivity.java
+!/android/java/org/b2recomp/app/TouchControlsView.java
 !/scripts/play.sh
 !/scripts/report.sh
 !/scripts/toolchain.py
@@ -133,6 +139,7 @@
 *.lnk
 *.json
 /build/
+/build-android/
 /cache/
 /targets/
 /deps/
@@ -151,3 +158,6 @@
 # ---- 10. exceptions to rule 9 (a later rule wins): checked files only
 # numbers of the standard test run (fps, CPU ms, margins, run names); no game strings, no images
 !/tests/bench_baseline.json
+
+# added from me
+GAME_DATA/

@@ -5,6 +5,14 @@
 #include <string.h>
 #include <windows.h>
 #include <math.h>
+#ifndef _WIN32
+#include <sched.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#ifdef __ANDROID__
+#include <sys/prctl.h>
+#endif
+#endif
 #include "runtime.h"
 #include "hostrt.h"
 #include "gfx_options.h"
@@ -119,9 +127,14 @@ static LONG64 g_ps_phase[10];                          /* where in the refresh t
 #define PC_STR(x) PC_STR2(x)
 static ULONG g_pc_ids[128];
 static int g_pc_n = -1, g_pc_on = 1;
+static int g_pc_crit_on;
 static const char *g_pc_why = "performance cores asked for";
 static uint8_t g_cpu_class[256], g_class_max;
 static volatile LONG64 g_pc_frames, g_pc_frames_slow;
+#ifndef _WIN32
+static cpu_set_t g_pc_big_set, g_pc_all_set;
+static volatile LONG g_pc_init_lock;
+#endif
 static void pcore_init(void) {
 #ifdef _WIN32
     ULONG len = 0;
@@ -148,6 +161,7 @@ static void pcore_init(void) {
         }
     free(buf);
     if (!nslow) { g_pc_n = 0; printf("display: CPU: %d logical processors of one class: nothing to choose%c", ncpu, 10); return; }
+    g_pc_crit_on = g_pc_on;
     if (g_pc_on && g_pc_n < PC_MIN && mode != 2) { g_pc_on = 0; g_pc_why = "left to the system: too few performance processors for the game's threads"; }
     printf("display: CPU: %s%d logical processors, %d of the performance class, %d of an efficiency class: %s%c", nsim > 0 ? "TEST SSBU_PCORES_SIM: " : "", ncpu, g_pc_n, nslow,
            g_pc_on ? "the game's threads, the render thread and the refresh clock run on the performance class only; the process asks not to be throttled (SSBU_PCORES=0: left to the system)"
@@ -160,13 +174,87 @@ static void pcore_init(void) {
         SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &st, sizeof st);
     }
 #else
-    g_pc_n = 0;                                    /* [Recomps#1] Linux: CPU sets are Windows' hybrid-CPU API; the kernel places the threads */
+    while (InterlockedExchange(&g_pc_init_lock, 1)) YieldProcessor();
+    if (g_pc_n >= 0) { InterlockedExchange(&g_pc_init_lock, 0); return; }
+    const char *e = getenv("SSBU_PCORES");
+    int mode = e && e[0] ? atoi(e) : 1;
+    uint32_t cap[256] = {0}, min_cap = 0xffffffffu, max_cap = 0;
+    int ncpu = 0, nbig = 0, nslow = 0;
+    CPU_ZERO(&g_pc_big_set);
+    CPU_ZERO(&g_pc_all_set);
+    for (int i = 0; i < 64; i++) {
+        char p[96];
+        snprintf(p, sizeof p, "/sys/devices/system/cpu/cpu%d/cpu_capacity", i);
+        FILE *f = fopen(p, "r");
+        unsigned long v = 0;
+        int ok = f && fscanf(f, "%lu", &v) == 1 && v > 0;
+        if (f) fclose(f);
+        if (!ok) { if (ncpu && i > ncpu + 4) break; continue; }
+        cap[i] = (uint32_t)v;
+        CPU_SET(i, &g_pc_all_set);
+        if (cap[i] < min_cap) min_cap = cap[i];
+        if (cap[i] > max_cap) max_cap = cap[i];
+        if (i + 1 > ncpu) ncpu = i + 1;
+    }
+    if (max_cap > min_cap && ncpu > 0) {
+        g_class_max = 1;
+        uint32_t thresh = min_cap + (max_cap - min_cap) / 2;
+        for (int i = 0; i < ncpu; i++) if (cap[i]) {
+            if (cap[i] >= thresh) { g_cpu_class[i] = 1; CPU_SET(i, &g_pc_big_set); nbig++; }
+            else { g_cpu_class[i] = 0; nslow++; }
+        }
+    }
+    if (!nslow || !nbig) {
+        g_pc_n = 0; g_pc_on = 0; g_pc_crit_on = 0;
+        printf("display: CPU: homogeneous or unknown capacity (%d CPUs): left to the system\n", ncpu);
+    } else {
+        g_pc_n = nbig;
+        g_pc_crit_on = mode != 0;
+        g_pc_on = mode == 2 || (mode != 0 && nbig >= PC_MIN);
+        g_pc_why = !mode ? "SSBU_PCORES=0: left to the system"
+                 : g_pc_on ? "the game's threads run on the performance cluster"
+                           : "critical threads (main + render) pinned to big cluster; workers left to all cores";
+        printf("display: CPU: %d CPUs (%d big cap=%u, %d little cap=%u): %s\n",
+               ncpu, nbig, (unsigned)max_cap, nslow, (unsigned)min_cap, g_pc_why);
+    }
+    InterlockedExchange(&g_pc_init_lock, 0);
 #endif
 }
 /* the calling thread: performance cores only (once per thread is enough; cheap to repeat) */
 void display_perf_thread(void) {
     if (g_pc_n < 0) pcore_init();
+#ifdef _WIN32
     if (g_pc_on && g_pc_n > 0) SetThreadSelectedCpuSets(GetCurrentThread(), g_pc_ids, (ULONG)g_pc_n);
+#else
+    if (g_pc_n > 0) {
+        if (g_pc_on) sched_setaffinity(0, sizeof g_pc_big_set, &g_pc_big_set);
+        else if (g_pc_crit_on) sched_setaffinity(0, sizeof g_pc_all_set, &g_pc_all_set);
+    }
+#endif
+}
+/* critical frame-pacing threads (main + render): always pinned to big cores on hybrid SoCs (including 2+6) */
+void display_critical_thread(void) {
+    if (g_pc_n < 0) pcore_init();
+#ifdef _WIN32
+    if (g_pc_on && g_pc_n > 0) SetThreadSelectedCpuSets(GetCurrentThread(), g_pc_ids, (ULONG)g_pc_n);
+#else
+    if (g_pc_crit_on && g_pc_n > 0) {
+        sched_setaffinity(0, sizeof g_pc_big_set, &g_pc_big_set);
+        setpriority(PRIO_PROCESS, 0, -4);
+    }
+#endif
+}
+/* video decode thread (CriManaDecodeThread): keep at nice 0 (strictly below main/render's -4) and allow big-core
+ * execution when at least 2 big cores exist, so CRI Sofdec2 decode is never trapped on slow efficiency cores. */
+void display_video_decode_thread(int tid) {
+    if (g_pc_n < 0) pcore_init();
+#ifndef _WIN32
+    if (g_pc_crit_on && g_pc_n >= 2)
+        sched_setaffinity((pid_t)tid, sizeof g_pc_big_set, &g_pc_big_set);
+    setpriority(PRIO_PROCESS, (id_t)tid, 0);
+#else
+    (void)tid;
+#endif
 }
 static void precise_wait_until(LONGLONG target, HANDLE timer) {
     LARGE_INTEGER now, due;
@@ -431,6 +519,7 @@ static DWORD WINAPI window_thread(LPVOID arg) {
  * the focus and the end of the game let it go), the close button as the exit request. Below: the few Win32 window
  * functions the rest of the runtime calls (runtime/linux/windows.h), answered from this window and SDL's keyboard. */
 #include <SDL3/SDL.h>
+#include <SDL3/SDL_vulkan.h>
 static volatile LONG g_mdx, g_mdy, g_mouse_want, g_mouse_hold, g_mouse_dirty, g_title_dirty, g_show_cmd;
 static int g_mouse_clipped, g_mouse_grab;
 static char g_title_want[160];
@@ -469,10 +558,12 @@ static void window_close(void) {                            /* the exit request,
 
 static char g_title[96];
 
-static DWORD WINAPI window_thread(LPVOID arg) {
-    (void)arg;
+static SDL_Window *window_create(void) {
     const GfxOptions *go = gfx_options();
     SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
+#ifdef __ANDROID__
+    SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+#endif
     if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) { printf("display: SDL video could not start: %s\n", SDL_GetError()); fflush(stdout); _exit(1); }
     char exe[MAX_PATH] = "";
     GetModuleFileNameA(NULL, exe, sizeof exe);
@@ -481,62 +572,138 @@ static DWORD WINAPI window_thread(LPVOID arg) {
     snprintf(g_title, sizeof g_title, "%s", getenv("SSBU_TITLE") ? getenv("SSBU_TITLE") : "B2recomp");
     SDL_WindowFlags fl = SDL_WINDOW_VULKAN | (visible ? 0 : SDL_WINDOW_HIDDEN);
     int cw = go->width, ch = go->height;
+#ifdef __ANDROID__
+    fl |= SDL_WINDOW_FULLSCREEN;
+    { SDL_Rect b; if (SDL_GetDisplayBounds(SDL_GetPrimaryDisplay(), &b) && b.w > 0 && b.h > 0) { cw = b.w; ch = b.h; } }
+    if (cw < ch) { int tmp = cw; cw = ch; ch = tmp; }
+#else
     if (go->window_mode) {                                  /* borderless / fullscreen: the primary monitor's size */
         SDL_Rect b;
         fl |= SDL_WINDOW_BORDERLESS;
         if (SDL_GetDisplayBounds(SDL_GetPrimaryDisplay(), &b)) { cw = b.w; ch = b.h; }
         if (go->window_mode == 2) fl |= SDL_WINDOW_FULLSCREEN | SDL_WINDOW_ALWAYS_ON_TOP;
     } else fl |= SDL_WINDOW_RESIZABLE;
+#endif
     printf("display: window %s, client %dx%d (graphics.ini; SDL3 video driver %s)\n", go->window_mode == 2 ? "fullscreen" : go->window_mode ? "borderless" : "windowed",
            cw, ch, SDL_GetCurrentVideoDriver() ? SDL_GetCurrentVideoDriver() : "?");
-    SDL_Window *w = SDL_CreateWindow(g_title, cw, ch, fl);
-    if (!w) { printf("display: SDL_CreateWindow failed: %s\n", SDL_GetError()); fflush(stdout); _exit(1); }
-    g_hwnd = (HWND)w;
-    InterlockedExchange(&g_ready, 1);
-    float fx = 0, fy = 0;                                   /* fractions of a count the mouse moved (SDL3 reports float) */
-    for (;;) {
-        SDL_Event e;
-        if (SDL_WaitEventTimeout(&e, 10)) do {
-            switch (e.type) {
-            case SDL_EVENT_QUIT: case SDL_EVENT_WINDOW_CLOSE_REQUESTED: window_close(); break;
-            case SDL_EVENT_MOUSE_MOTION:
-                if (g_mouse_want && g_mouse_grab) {
-                    fx += e.motion.xrel; fy += e.motion.yrel;
-                    LONG dx = (LONG)fx, dy = (LONG)fy;
-                    fx -= (float)dx; fy -= (float)dy;
-                    if (dx) InterlockedAdd(&g_mdx, dx);
-                    if (dy) InterlockedAdd(&g_mdy, dy);
+    {
+        const char *custom_vk = vk_custom_driver_path();
+        if (custom_vk) {
+            /* Preload custom driver through our Win32 compat loader first (loads companion .so files too). */
+            LoadLibraryA("vulkan-1.dll");
+            custom_vk = vk_custom_driver_path();
+            if (custom_vk) {
+                SDL_SetHint(SDL_HINT_VULKAN_LIBRARY, custom_vk);
+                if (!SDL_Vulkan_LoadLibrary(custom_vk)) {
+                    vk_custom_driver_fallback(SDL_GetError());
+                    SDL_SetHint(SDL_HINT_VULKAN_LIBRARY, "libvulkan.so");
+                    SDL_Vulkan_LoadLibrary(NULL);
                 }
-                break;
-            case SDL_EVENT_MOUSE_BUTTON_DOWN:
-                if (g_mouse_want && !g_mouse_grab && (SDL_GetWindowFlags(w) & SDL_WINDOW_INPUT_FOCUS)) {
-                    g_mouse_grab = 1;
-                    InterlockedExchange(&g_mouse_hold, 1);
-                    mouse_update(w);
-                }
-                break;
-            case SDL_EVENT_KEY_DOWN:
-                if (e.key.key == SDLK_ESCAPE && g_mouse_grab && !fills_monitor(w)) { g_mouse_grab = 0; mouse_update(w); }
-                break;
-            case SDL_EVENT_WINDOW_FOCUS_GAINED: case SDL_EVENT_WINDOW_FOCUS_LOST: case SDL_EVENT_WINDOW_MINIMIZED:
-            case SDL_EVENT_WINDOW_RESTORED: case SDL_EVENT_WINDOW_RESIZED: case SDL_EVENT_WINDOW_MOVED:
-                mouse_update(w);
-                break;
-            default: break;
             }
-        } while (SDL_PollEvent(&e));
-        if (InterlockedExchange(&g_mouse_dirty, 0)) mouse_update(w);
-        { LONG sc = InterlockedExchange(&g_show_cmd, 0); if (sc == 1) SDL_MinimizeWindow(w); else if (sc == 2) SDL_RestoreWindow(w); }
-        if (InterlockedExchange(&g_title_dirty, 0)) {
-            char t[160];
-            AcquireSRWLockShared(&g_title_lock);
-            snprintf(t, sizeof t, "%s", g_title_want);
-            ReleaseSRWLockShared(&g_title_lock);
-            SDL_SetWindowTitle(w, t);
         }
     }
+    SDL_Window *w = SDL_CreateWindow(g_title, cw, ch, fl);
+    if (!w && vk_custom_driver_path()) {
+        vk_custom_driver_fallback(SDL_GetError());
+        SDL_Vulkan_UnloadLibrary();
+        SDL_SetHint(SDL_HINT_VULKAN_LIBRARY, "libvulkan.so");
+        SDL_Vulkan_LoadLibrary(NULL);
+        w = SDL_CreateWindow(g_title, cw, ch, fl);
+    }
+    if (!w) { printf("display: SDL_CreateWindow failed: %s\n", SDL_GetError()); fflush(stdout); _exit(1); }
+#ifdef __ANDROID__
+    for (int tries = 0; tries < 25; tries++) {
+        SDL_PumpEvents();
+        int pw = 0, ph = 0;
+        if (SDL_GetWindowSizeInPixels(w, &pw, &ph) && pw >= ph && pw > 0) break;
+        Sleep(20);
+    }
+#endif
+    g_hwnd = (HWND)w;
+    InterlockedExchange(&g_ready, 1);
+    return w;
+}
+
+static void window_event_dispatch(SDL_Window *w, const SDL_Event *e, float *fx, float *fy) {
+    switch (e->type) {
+    case SDL_EVENT_QUIT: case SDL_EVENT_WINDOW_CLOSE_REQUESTED: window_close(); break;
+    case SDL_EVENT_MOUSE_MOTION:
+        if (g_mouse_want && g_mouse_grab) {
+            *fx += e->motion.xrel; *fy += e->motion.yrel;
+            LONG dx = (LONG)*fx, dy = (LONG)*fy;
+            *fx -= (float)dx; *fy -= (float)dy;
+            if (dx) InterlockedAdd(&g_mdx, dx);
+            if (dy) InterlockedAdd(&g_mdy, dy);
+        }
+        break;
+    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+        if (g_mouse_want && !g_mouse_grab && (SDL_GetWindowFlags(w) & SDL_WINDOW_INPUT_FOCUS)) {
+            g_mouse_grab = 1;
+            InterlockedExchange(&g_mouse_hold, 1);
+            mouse_update(w);
+        }
+        break;
+    case SDL_EVENT_KEY_DOWN:
+        if (e->key.key == SDLK_ESCAPE && g_mouse_grab && !fills_monitor(w)) { g_mouse_grab = 0; mouse_update(w); }
+        break;
+    case SDL_EVENT_WINDOW_FOCUS_GAINED: case SDL_EVENT_WINDOW_FOCUS_LOST: case SDL_EVENT_WINDOW_MINIMIZED:
+    case SDL_EVENT_WINDOW_RESTORED: case SDL_EVENT_WINDOW_RESIZED: case SDL_EVENT_WINDOW_MOVED:
+        mouse_update(w);
+        break;
+    default: break;
+    }
+}
+static void window_event_finish(SDL_Window *w) {
+    if (InterlockedExchange(&g_mouse_dirty, 0)) mouse_update(w);
+    { LONG sc = InterlockedExchange(&g_show_cmd, 0); if (sc == 1) SDL_MinimizeWindow(w); else if (sc == 2) SDL_RestoreWindow(w); }
+    if (InterlockedExchange(&g_title_dirty, 0)) {
+        char t[160];
+        AcquireSRWLockShared(&g_title_lock);
+        snprintf(t, sizeof t, "%s", g_title_want);
+        ReleaseSRWLockShared(&g_title_lock);
+        SDL_SetWindowTitle(w, t);
+    }
+}
+static void window_event_step(SDL_Window *w, float *fx, float *fy) {
+    SDL_Event e;
+    if (SDL_WaitEventTimeout(&e, 10)) do {
+        window_event_dispatch(w, &e, fx, fy);
+    } while (SDL_PollEvent(&e));
+    window_event_finish(w);
+}
+
+static DWORD WINAPI window_thread(LPVOID arg) {
+    (void)arg;
+    SDL_Window *w = window_create();
+    float fx = 0, fy = 0;                                   /* fractions of a count the mouse moved (SDL3 reports float) */
+    for (;;) window_event_step(w, &fx, &fy);
     return 0;
 }
+
+#ifdef __ANDROID__
+DWORD display_android_wait(HANDLE guest_thread, DWORD timeout_ms) {
+    SDL_Window *w = (SDL_Window *)g_hwnd;
+    float fx = 0, fy = 0;
+    ULONGLONG t0 = GetTickCount64();
+    prctl(PR_SET_NAME, "B2_SDLMain", 0, 0, 0);
+    /* SDLThread starts at THREAD_PRIORITY_DISPLAY (nice -4); once the game is running
+     * this loop only polls lifecycle/window events every 16 ms and should not preempt
+     * render_thread or guest_main on the big cores. Also use non-blocking SDL_PollEvent
+     * + Sleep(16) instead of SDL_WaitEventTimeout(10), which busy-spun ~55% of a core. */
+    setpriority(PRIO_PROCESS, 0, 0);
+    for (;;) {
+        if (WaitForSingleObject(guest_thread, 0) == WAIT_OBJECT_0) return WAIT_OBJECT_0;
+        if (timeout_ms != INFINITE && GetTickCount64() - t0 >= timeout_ms) return WAIT_TIMEOUT;
+        if (w) {
+            SDL_Event e;
+            for (int n = 0; n < 64 && SDL_PollEvent(&e); n++)
+                window_event_dispatch(w, &e, &fx, &fy);
+            window_event_finish(w);
+        }
+        Sleep(16);
+    }
+}
+#endif
 
 /* ---- the Win32 window functions of runtime/linux/windows.h, for the rest of the runtime */
 HWND GetForegroundWindow(void) {                            /* this window when it has the keyboard focus, else none */
@@ -634,6 +801,9 @@ int MessageBoxW(HWND h, LPCWSTR text, LPCWSTR caption, UINT type) {
 /* Signals the guest's vsync event 60 times per second. */
 static DWORD WINAPI vsync_thread(LPVOID arg) {
     (void)arg;
+#ifdef __ANDROID__
+    prctl(PR_SET_NAME, "B2_Vsync", 0, 0, 0);
+#endif
     LARGE_INTEGER next;
     QueryPerformanceCounter(&next);
     if (!old_pacing()) {
@@ -801,8 +971,13 @@ void display_init(void) {
      * SSBU_TIMER_PERIOD=<ms> (default 1; 0 = leave the system default). */
     { const char *e = getenv("SSBU_TIMER_PERIOD"); int ms = e ? atoi(e) : 1; if (ms > 0) { MMRESULT r = timeBeginPeriod((UINT)ms); printf("display: system timer period %d ms requested (%s)%c", ms, r == TIMERR_NOERROR ? "ok" : "refused", 10); } }
     hitch_init();
+#ifdef __ANDROID__
+    (void)window_thread;
+    window_create();
+#else
     CreateThread(NULL, 0, window_thread, NULL, 0, NULL);
     while (!g_ready) Sleep(1);
+#endif
     nvn_gl_start(g_hwnd);
     speed_init();
     if (!g_lockstep && !old_pacing()) CreateThread(NULL, 0, vblank_thread, NULL, 0, NULL);      /* session 14: the display's vblanks, timed */
@@ -852,15 +1027,19 @@ static void frame_queued(void) {
     second_frames++;
     {   /* session 14: the game's thread on the performance cores (set once), and where it is seen at each present */
         static DWORD tid;
-        if (tid != GetCurrentThreadId()) { tid = GetCurrentThreadId(); display_perf_thread(); }
+        if (tid != GetCurrentThreadId()) { tid = GetCurrentThreadId(); display_critical_thread(); }
         if (g_pc_n > 0) { g_pc_frames++; if (g_cpu_class[GetCurrentProcessorNumber() & 255] < g_class_max) g_pc_frames_slow++; }
     }
     if (InterlockedExchange(&g_planned, 0)) {                      /* session 14: decided before the present (display_present_plan) */
         LONG64 held = InterlockedExchange64(&g_hold_ticks, 0);
         if (held) nvn_pf_pace(held);                               /* the hold of the finished frame is pacing time (it replaces the wait after the present) */
     } else {
-    LONG64 at = g_vsync_n + 1, iv = eff_interval();
-    if (!iv) at = g_vsync_n;                                       /* interval 0: shown at once, nobody waits */
+    LONG64 now_n = g_vsync_n, at = now_n + 1, iv = eff_interval();
+#ifdef __ANDROID__
+    if (!iv || now_n >= g_latch + iv) at = now_n;
+#else
+    if (!iv) at = now_n;                                           /* interval 0: shown at once, nobody waits */
+#endif
     else if (at < g_latch + iv) at = g_latch + iv;
     g_latch = at;
     InterlockedExchange(&g_latch_pending, iv != 0);
@@ -1082,7 +1261,11 @@ void display_present_plan(int vulkan) {
     pace_options();
     LONG64 now_n = g_vsync_n, iv = eff_interval(), prev = g_latch, at = now_n + 1;
     int on_time = iv && now_n < prev + iv && prev + iv - now_n <= 6;
+#ifdef __ANDROID__
+    if (!iv || !on_time) at = now_n;
+#else
     if (!iv) at = now_n;
+#endif
     else if (at < prev + iv) at = prev + iv;
     g_latch = at;
     InterlockedExchange(&g_latch_pending, iv != 0);
@@ -1101,7 +1284,7 @@ void display_present_plan(int vulkan) {
 static volatile LONG64 g_defer_target;                 /* a finished frame is kept on the render thread for this tick */
 void nvn_front_post_present_flush(void);               /* nvn_gl.c: the kept present, as a job of the render thread */
 int display_present_defer(void) {
-    { static DWORD tid; if (tid != GetCurrentThreadId()) { tid = GetCurrentThreadId(); display_perf_thread(); } }      /* the render thread: performance cores */
+    { static DWORD tid; if (tid != GetCurrentThreadId()) { tid = GetCurrentThreadId(); display_critical_thread(); } }      /* the render thread: performance cores */
     LONG64 tgt = InterlockedExchange64(&g_hold_target, 0);
     l1_ready(tgt);
     if (!tgt || g_vsync_n >= tgt) return 0;

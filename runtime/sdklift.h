@@ -7,7 +7,7 @@
 #include "runtime.h"
 #include "hostrt.h"
 
-#define SDK_BASE 0x7500000000ULL          /* where the SDK image is mapped (text, rodata, data, bss) */
+#define SDK_BASE 0x7120000000ULL          /* where the SDK image is mapped (text, rodata, data, bss) */
 #include "image_layout.h"
 #define SDK_IMAGE_SIZE SDK_IMAGE_SPAN     /* [Recomps#1] our sdk.elf, from image_layout.h */
 

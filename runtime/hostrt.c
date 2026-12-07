@@ -11,6 +11,9 @@
 #include "image_layout.h"          /* [Recomps#1] FILE_IMAGE, IMAGE_SIZE, GUEST_RO_END, RELA(SZ), JMPREL, PLTRELSZ: generated from our main.elf */
 
 static ImportFn *g_handlers;
+typedef struct { ImportFn fn; const char *name; uint8_t fast; } ImpFast;
+static ImpFast *g_imp_fast;
+static int g_import_count_all = 1;
 static unsigned long long *g_import_calls;
 static int *g_import_order, g_import_order_count;
 static FILE *g_trace;
@@ -23,7 +26,14 @@ uint64_t nro_guest_function_of(uint64_t rip);
 void trace_printf(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
-    if (g_trace) { vfprintf(g_trace, fmt, ap); fflush(g_trace); }
+    if (g_trace) {
+        vfprintf(g_trace, fmt, ap);
+#ifdef __ANDROID__
+        if (g_trace_seq < 200 || (g_trace_seq & 63) == 0) fflush(g_trace);
+#else
+        fflush(g_trace);
+#endif
+    }
     va_end(ap);
 }
 
@@ -60,6 +70,15 @@ int rpt_printf(const char *fmt, ...) {
 static struct { uint64_t addr; void (*fn)(Ctx *); } *g_fn_hash;
 static unsigned g_fn_mask;
 static inline unsigned fn_hash(uint64_t addr) { return (unsigned)(((addr >> 2) * 0x9E3779B97F4A7C15ULL) >> 40); }
+static int g_fn_overrides;
+static void fn_hash_override(uint64_t addr, void (*fn)(Ctx *)) {
+    if (!g_fn_mask) return;
+    for (unsigned h = fn_hash(addr) & g_fn_mask;; h = (h + 1) & g_fn_mask) {
+        if (g_fn_hash[h].addr == addr) { g_fn_hash[h].fn = fn; g_fn_overrides++; return; }
+        if (!g_fn_hash[h].addr) return;
+    }
+}
+void cri_mpeg_register_overrides(void (*reg)(uint64_t addr, void (*fn)(Ctx *)));
 static void fn_hash_build(void) {
     unsigned size = 1024;
     while (size < (unsigned)fn_table_count * 2u) size <<= 1;
@@ -70,6 +89,9 @@ static void fn_hash_build(void) {
         g_fn_hash[h].addr = fn_table[i].addr; g_fn_hash[h].fn = fn_table[i].fn;
     }
     g_fn_mask = size - 1;
+    g_fn_overrides = 0;
+    cri_mpeg_register_overrides(fn_hash_override);
+    if (g_fn_overrides) printf("cri_mpeg_fast: %d Sofdec2 MPEG decoder kernels accelerated natively\n", g_fn_overrides);
 }
 static void (*lookup_guest(uint64_t addr))(Ctx *) {
     if (g_fn_mask) {
@@ -167,7 +189,7 @@ static int g_icall_mode = -1;
 static ULONGLONG g_icall_start, g_icall_end;
 static unsigned long long g_poke_fn, g_poke_off;
 static unsigned g_poke_val;
-static void icall_record(Ctx *c, uint64_t addr) {
+static __attribute__((noinline)) void icall_record(Ctx *c, uint64_t addr) {
     if (g_icall_mode < 0) {
         int s = 0, d = 0;
         const char *e = getenv("SSBU_ICALLS");
@@ -217,7 +239,7 @@ void icall_dump(FILE *out, uint64_t main_ctx) {
 
 /* [Recomps#1] A call through a pointer to something that is not a function: show every register that points at readable
  * memory, its first words, and what ITS first word points to (an object and its method table). */
-static void bad_icall(Ctx *c, uint64_t addr) {
+static __attribute__((noinline)) void bad_icall(Ctx *c, uint64_t addr) {
     printf("\nbad indirect call to 0x%llx from f_%llx (lr %llx)\n", (unsigned long long)addr, (unsigned long long)c->fn, (unsigned long long)c->x[30]);
     for (int r = 0; r < 31; r++) {
         uint64_t v = c->x[r];
@@ -233,19 +255,23 @@ static void bad_icall(Ctx *c, uint64_t addr) {
     guest_trap("indirect call to an address that is not a known function", addr);
 }
 
-void call_indirect(Ctx *c, uint64_t addr) {
-    if (g_icall_mode) icall_record(c, addr);
-    if (addr - GUEST_BASE < IMAGE_SIZE) {            /* P3: the common case first (a function of main); the ranges tested below do not overlap it */
-        void (*fn)(Ctx *) = lookup_guest(addr);
-        if (!fn) bad_icall(c, addr);                      /* [Recomps#1] reports the objects behind the call, then traps */
-        fn(c);
-        return;
-    }
+typedef struct { uint64_t addr; void (*fn)(Ctx *); } ICallSlot;
+static _Thread_local ICallSlot t_icall[256];
+
+static __attribute__((noinline)) void (*lookup_guest_miss(uint64_t addr, ICallSlot *slot))(Ctx *) {
+    void (*fn)(Ctx *) = lookup_guest(addr);
+    if (fn) { slot->addr = addr; slot->fn = fn; }
+    return fn;
+}
+
+static __attribute__((noinline)) void call_indirect_slow(Ctx *c, uint64_t addr) {
     if (addr >= HOSTFN_BASE && addr < HOSTFN_BASE + (uint64_t)g_hostfn_count * 16) {
         int i = (int)((addr - HOSTFN_BASE) / 16);
-        if (InterlockedIncrement64(&g_hostfn[i].calls) == 1) {
-            g_hostfn[i].first = InterlockedIncrement64(&g_hostfn_seq);
-            if (audit_path_hostfn(g_hostfn[i].name)) audit_path_hit("run-time host function", g_hostfn[i].name, c->x[30] - 4);
+        if (__builtin_expect(g_import_count_all || g_hostfn[i].calls < 4, 0)) {
+            if (InterlockedIncrement64(&g_hostfn[i].calls) == 1) {
+                g_hostfn[i].first = InterlockedIncrement64(&g_hostfn_seq);
+                if (audit_path_hostfn(g_hostfn[i].name)) audit_path_hit("run-time host function", g_hostfn[i].name, c->x[30] - 4);
+            }
         }
         t_hostfn = i;
         const char *saved_name = c->in_import;
@@ -266,6 +292,18 @@ void call_indirect(Ctx *c, uint64_t addr) {
     void (*fn)(Ctx *) = lookup_guest(addr);
     if (!fn) bad_icall(c, addr);                      /* [Recomps#1] reports the objects behind the call, then traps */
     fn(c);
+}
+
+void call_indirect(Ctx *c, uint64_t addr) {
+    if (__builtin_expect(g_icall_mode != 0, 0)) icall_record(c, addr);
+    if (__builtin_expect(addr - GUEST_BASE < IMAGE_SIZE, 1)) {            /* P3: the common case first (a function of main); the ranges tested below do not overlap it */
+        ICallSlot *slot = &t_icall[((uint32_t)(addr >> 2) * 0x9E3779B9u) >> 24];
+        void (*fn)(Ctx *) = __builtin_expect(slot->addr == addr, 1) ? slot->fn : lookup_guest_miss(addr, slot);
+        if (__builtin_expect(!fn, 0)) { bad_icall(c, addr); return; }     /* [Recomps#1] reports the objects behind the call, then traps */
+        fn(c);
+        return;
+    }
+    call_indirect_slow(c, addr);
 }
 
 /* Register context of the guest code running on this host thread, for crash reports. */
@@ -294,7 +332,11 @@ void register_imports(const ImportDef *defs, int count) {
     for (int d = 0; d < count; d++) {
         int found = 0;
         for (int i = 0; i < dyn_sym_count; i++) {
-            if (!dyn_syms[i].defined && strcmp(dyn_syms[i].name, defs[d].name) == 0) { g_handlers[i] = defs[d].fn; found = 1; }
+            if (!dyn_syms[i].defined && strcmp(dyn_syms[i].name, defs[d].name) == 0) {
+                g_handlers[i] = defs[d].fn;
+                if (g_imp_fast) { g_imp_fast[i].fn = defs[d].fn; g_imp_fast[i].name = dyn_syms[i].name; g_imp_fast[i].fast = 0; }
+                found = 1;
+            }
         }
         (void)found;
     }
@@ -335,7 +377,6 @@ static void audit_path_hit(const char *list, const char *name, uint64_t from);
 /* P3: exact call counts cost two interlocked increments on shared cache lines per import call (290 million calls in a
  * 240 s battle run, from every thread). They are kept only when SSBU_IMPORT_COUNTS=1 or SSBU_AUDIT_COUNTS is set;
  * otherwise an import is counted (and traced) for its first three calls, as before, and then called directly. */
-static int g_import_count_all = 1;
 /* close4: suspension of the application by the applet manager (nnmisc.c oe_watch; suyu am/applet.cpp UpdateSuspensionStateLocked ->
  * process->Suspend). While g_guest_frozen is set every guest thread stops at its next call of, or return from, an SDK function and
  * waits here (the console's kernel stops the threads wherever they are; a thread inside a kernel call finishes it there too). */
@@ -345,9 +386,9 @@ void guest_freeze_wait(void) { while (g_guest_frozen) Sleep(5); }
  * frame in which they took more than 2 ms a line says how many there were, what they cost, the slowest one (with the text
  * its third argument points at when it is a printable string: the format of a formatting function) and how many different
  * return addresses called it. Off: one compare per import call. */
-static void host_import_real(Ctx *c, int sym);
+static __attribute__((noinline)) void host_import_real(Ctx *c, int sym);
 static int g_watch_sym = -2;
-void host_import(Ctx *c, int sym) {
+static __attribute__((noinline)) void host_import_watch(Ctx *c, int sym) {
     if (g_watch_sym == -2) {
         const char *e = getenv("SSBU_IMPORT_WATCH");
         int w = -1;
@@ -384,10 +425,28 @@ void host_import(Ctx *c, int sym) {
     { int k = 0; for (; k < nras; k++) if (ras[k] == ra) break; if (k == nras && nras < 64) ras[nras++] = ra; }
     InterlockedExchange(&lock, 0);
 }
-static void host_import_real(Ctx *c, int sym) {
+void host_import(Ctx *c, int sym) {
+    if (__builtin_expect(g_watch_sym == -2 || sym == g_watch_sym, 0)) { host_import_watch(c, sym); return; }
+    if (__builtin_expect(g_guest_frozen != 0, 0)) guest_freeze_wait();
+    ImpFast *f = &g_imp_fast[sym];
+    if (__builtin_expect(f->fast != 0, 1)) {
+        const char *saved_name = c->in_import;
+        uint64_t saved_from = c->import_from;
+        c->in_import = f->name;
+        c->import_from = c->x[30] - 4;
+        f->fn(c);
+        c->in_import = saved_name;
+        c->import_from = saved_from;
+        if (__builtin_expect(g_guest_frozen != 0, 0)) guest_freeze_wait();
+        return;
+    }
+    host_import_real(c, sym);
+}
+static __attribute__((noinline)) void host_import_real(Ctx *c, int sym) {
     static volatile LONG order_count;
     if (g_guest_frozen) guest_freeze_wait();
     if (!g_import_count_all && g_import_calls[sym] >= 3 && g_handlers[sym]) {
+        if (g_imp_fast) { g_imp_fast[sym].fn = g_handlers[sym]; g_imp_fast[sym].name = dyn_syms[sym].name; g_imp_fast[sym].fast = 1; }
         const char *saved_name = c->in_import;
         uint64_t saved_from = c->import_from;
         c->in_import = dyn_syms[sym].name;
@@ -401,6 +460,7 @@ static void host_import_real(Ctx *c, int sym) {
     unsigned long long n = (unsigned long long)InterlockedIncrement64((volatile LONG64 *)&g_import_calls[sym]);
     if (n == 1) { g_import_order[InterlockedIncrement(&order_count) - 1] = sym; g_import_order_count = order_count; }
     ImportFn fn = g_handlers[sym];
+    if (!g_import_count_all && n >= 3 && fn && g_imp_fast) { g_imp_fast[sym].fn = fn; g_imp_fast[sym].name = dyn_syms[sym].name; g_imp_fast[sym].fast = 1; }
     InterlockedIncrement64((volatile LONG64 *)&g_trace_seq);
     if (n == 1 && g_import_open && g_import_open[sym]) audit_path_hit("import", dyn_syms[sym].name, c->x[30] - 4);
     if (n <= 3) {
@@ -527,6 +587,8 @@ static LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep) {
 /* ---------------------------------------------------------------- loader */
 void runtime_init(const char *elf, const char *trace_path) {
     g_handlers = calloc((size_t)dyn_sym_count, sizeof *g_handlers);
+    g_imp_fast = calloc((size_t)dyn_sym_count, sizeof *g_imp_fast);
+    for (int i = 0; i < dyn_sym_count; i++) g_imp_fast[i].name = dyn_syms[i].name;
     g_import_calls = calloc((size_t)dyn_sym_count, sizeof *g_import_calls);
     g_import_order = calloc((size_t)dyn_sym_count, sizeof *g_import_order);
     g_by_host = malloc((size_t)fn_table_count * sizeof *g_by_host);
@@ -613,6 +675,11 @@ void runtime_init(const char *elf, const char *trace_path) {
 
 /* 0 = real code; 1 = empty body; 2 = only stores constants (x0 := *x0 when *sets_x0) */
 int audit_trivial(ImportFn fn, long long *x0, int *sets_x0) {
+#if defined(__aarch64__)
+    (void)fn;
+    *x0 = 0; *sets_x0 = 0;
+    return 0;
+#else
     const unsigned char *p = (const unsigned char *)fn;
     int stores = 0;
     long long rax = 0;
@@ -644,6 +711,7 @@ int audit_trivial(ImportFn fn, long long *x0, int *sets_x0) {
         return 0;
     }
     return 0;
+#endif
 }
 
 static int audit_listed(const char *name) {

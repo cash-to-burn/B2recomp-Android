@@ -46,13 +46,30 @@ int host_fixed_clock(uint64_t lr) {
     if (on < 0) { const char *e = getenv("SSBU_FIXED_SEED"); on = e && *e; if (on) printf("fixed seed: the clock reads at 7100047d20, 7100138534, 710366d1f0, 710366d388 return a constant (SSBU_FIXED_SEED)\n"); }
     return on && (lr == 0x7100047d20ULL || lr == 0x7100138534ULL || lr == 0x710366d1f0ULL || lr == 0x710366d388ULL);
 }
+static int g_tick_diag = -1;
+static __attribute__((noinline)) int tick_diag_check(Ctx *c) {
+    if (g_tick_diag < 0) {
+        const char *e1 = getenv("SSBU_TICK_CALLERS"), *e2 = getenv("SSBU_FIXED_SEED");
+        g_tick_diag = (e1 != NULL) | ((e2 && *e2) ? 2 : 0);
+    }
+    if (g_tick_diag & 1) host_clock_caller("GetSystemTick", c->x[30]);
+    if ((g_tick_diag & 2) && host_fixed_clock(c->x[30])) { RET(0x123456789ULL); return 1; }
+    return 0;
+}
 static void os_GetSystemTick(Ctx *c) {
-    LARGE_INTEGER now, freq;
-    host_clock_caller("GetSystemTick", c->x[30]);
-    if (host_fixed_clock(c->x[30])) { RET(0x123456789ULL); return; }
+    if (__builtin_expect(g_tick_diag != 0, 0)) {
+        if (tick_diag_check(c)) return;
+    }
+    LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
+#ifndef _WIN32
+    /* QueryPerformanceFrequency is fixed at 1,000,000,000 ns/s on Linux/Android: 19.2 MHz = ns * 192 / 10000. */
+    RET((uint64_t)(((unsigned __int128)(uint64_t)now.QuadPart * 192u) / 10000u));
+#else
+    LARGE_INTEGER freq;
     QueryPerformanceFrequency(&freq);
     RET((uint64_t)((double)now.QuadPart * (double)TICK_HZ / (double)freq.QuadPart));
+#endif
 }
 static void os_GetSystemTickFrequency(Ctx *c) { RET(TICK_HZ); }
 
@@ -241,7 +258,7 @@ static void util_RelocationTable_Relocate(Ctx *c) {
         }
     }
     wr16(file + 0x14, rd16(file + 0x14) | 1);                             /* mark relocated */
-    trace_printf("     util relocate file %llx: %u sections, %llu pointers rebased\n", (unsigned long long)file, nsec, fixed);
+    { static int n_reloc_log; if (n_reloc_log++ < 32) trace_printf("     util relocate file %llx: %u sections, %llu pointers rebased\n", (unsigned long long)file, nsec, fixed); }
 }
 static void util_ReferSymbol(Ctx *c) { (void)c; }                                      /* returns its argument */
 

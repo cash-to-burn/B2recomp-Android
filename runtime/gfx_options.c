@@ -226,6 +226,10 @@ static BOOL CALLBACK opt_load(PINIT_ONCE once, PVOID arg, PVOID *ctx) {
         else unknown++;
     }
     if (f) fclose(f);
+    {
+        const char *asp = getenv("SSBU_VK_ASPECT");
+        if (asp && *asp) o->aspect_stretch = !_stricmp(asp, "stretch");
+    }
     if (!o->frame_rate) o->frame_rate = 60;
     /* [Recomps#1] frame_rate above 60: switch on the lifted code's frame-rate patch (scripts/fps_patch.py), which reads
      * RECOMPS_UNCAP / RECOMPS_UNCAP_FPS with getenv the first time the game's clock runs (after this, at the first frame).

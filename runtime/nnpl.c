@@ -42,7 +42,7 @@ static struct { void *data; size_t size; int tried; char path[MAX_PATH]; } g_fon
  * Noto Sans (KDE, SteamOS, Fedora: its variable file), DejaVu Sans, Liberation Sans, Ubuntu ... */
 #include <dirent.h>
 #include <sys/stat.h>
-static const char *const k_linux_fonts[] = { "NotoSans-Regular.ttf", "NotoSans[wght].ttf", "DejaVuSans.ttf",
+static const char *const k_linux_fonts[] = { "NotoSans-Regular.ttf", "NotoSans[wght].ttf", "Roboto-Regular.ttf", "DroidSans.ttf", "DejaVuSans.ttf",
     "LiberationSans-Regular.ttf", "Ubuntu-R.ttf", "OpenSans-Regular.ttf", "Arimo-Regular.ttf", "FreeSans.ttf", "arial.ttf",
     "Arial.ttf" };
 static int font_find(const char *dir, const char *name, int depth, char *out, size_t n) {
@@ -68,7 +68,7 @@ static int linux_font(char *out, size_t n) {              /* once: every font ty
         char a[PATH_MAX] = "", b[PATH_MAX] = "";
         const char *home = getenv("HOME");
         if (home) { snprintf(a, sizeof a, "%s/.local/share/fonts", home); snprintf(b, sizeof b, "%s/.fonts", home); }
-        const char *roots[] = { "/usr/share/fonts", "/usr/local/share/fonts", a, b };
+        const char *roots[] = { "/system/fonts", "/usr/share/fonts", "/usr/local/share/fonts", a, b };
         done = 1;
         for (size_t f = 0; f < sizeof k_linux_fonts / sizeof k_linux_fonts[0] && !found[0]; f++)
             for (size_t r = 0; r < sizeof roots / sizeof roots[0] && !found[0]; r++)
