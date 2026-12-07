@@ -22,7 +22,7 @@ enum {
 
 typedef struct {
     uint16_t reg;
-    uint8_t is_uint, is_highp, is_unbounded, written, is_pred_copy, multi_write;
+    uint8_t is_uint, is_highp, is_unbounded, is_recip, is_depth_taint, written, is_pred_copy, multi_write;
     int copy_from;
     int first_stmt;
     int nsrcs;
@@ -364,9 +364,9 @@ static int fs_opt_pass(Mx *e, char **decl_out, char **exit_out, int *out_medp) {
     if (mode < 0) {
         const char *ev = getenv("SSBU_VK_FS_MEDP");
 #ifdef __ANDROID__
-        mode = ev ? atoi(ev) : 3; /* 2 = highp SSA + DCE, 3 = safe mediump (Android default), 1 = aggressive mediump, 0 = off */
+        mode = ev ? atoi(ev) : 4; /* 4 = balanced safe mediump (Android default), 3 = strict safe mediump, 2 = highp SSA + DCE, 1 = aggressive mediump, 0 = off */
 #else
-        mode = ev ? atoi(ev) : 2; /* 2 = highp SSA + DCE, 3 = safe mediump, 1 = aggressive mediump, 0 = off */
+        mode = ev ? atoi(ev) : 2; /* 2 = highp SSA + DCE, 3 = strict safe mediump, 4 = balanced safe mediump, 1 = aggressive mediump, 0 = off */
 #endif
     }
     if (vs_mode < 0) {
@@ -385,7 +385,7 @@ static int fs_opt_pass(Mx *e, char **decl_out, char **exit_out, int *out_medp) {
     if (is_vs && !vs_mode) return 0;
     if (e->any_jump || e->uses_cc || e->uses_gmem || e->uses_smem || e->uses_lmem || e->uses_sub_basic || e->uses_tf) return 0;
     if (e->insns < 5) return 0;
-    const int allow_medp = is_fs && ((mode == 3) ? (e->insns >= 12) : ((mode == 1) && (e->insns >= 28 || (e->insns >= 10 && e->uses_alpha))));
+    const int allow_medp = is_fs && ((mode == 3 || mode == 4) ? (e->insns >= 12) : ((mode == 1) && (e->insns >= 28 || (e->insns >= 10 && e->uses_alpha))));
     if (!e->s || (is_fs && !e->exitcode[0])) return 0;
     if (strstr(e->s, "H(") || strstr(e->s, "HM(") || strstr(e->s, "Half") || strstr(e->s, "mx_bfe") ||
         strstr(e->s, "mx_bfi") || strstr(e->s, "mx_addc") || strstr(e->s, "mx_shf") || strstr(e->s, "mx_f2i") ||
@@ -519,7 +519,10 @@ static int fs_opt_pass(Mx *e, char **decl_out, char **exit_out, int *out_medp) {
                     dd = NEW_DEF(rd, 0, nstmts);
                 }
                 if (st->ndst >= 4) goto bail;
-                if (mode == 3 && strstr(st->tex_call, "Shadow")) defs[dd].is_highp = 1;
+                if ((mode == 3 || mode == 4) && strstr(st->tex_call, "Shadow")) {
+                    defs[dd].is_highp = 1;
+                    if (mode == 4) defs[dd].is_depth_taint = 1;
+                }
                 st->tex_tv_comp[st->ndst] = (uint8_t)comp;
                 st->dst[st->ndst++] = dd;
                 q = semi + 1;
@@ -629,6 +632,19 @@ static int fs_opt_pass(Mx *e, char **decl_out, char **exit_out, int *out_medp) {
                     st->expr_unbounded = 1;
                 } else if (fso_expr_unbounded(st->fp_expr)) {
                     st->expr_unbounded = 1;
+                }
+            } else if (is_fs && mode == 4) {
+                if (fso_expr_sensitive_op(st->fp_expr) || fso_expr_has_large_hex(st->fp_expr)) {
+                    for (int k = 0; k < st->nsrc; k++) defs[st->src[k]].is_highp = 1;
+                    st->force_highp_op = 1;
+                    if (strstr(st->fp_expr, "inversesqrt(") || strstr(st->fp_expr, "1.0 /")) {
+                        defs[dd].is_highp = 1;
+                        defs[dd].is_recip = 1;
+                    }
+                    if (strstr(st->fp_expr, "gl_FragCoord") || strstr(st->fp_expr, "dFdx") || strstr(st->fp_expr, "dFdy")) {
+                        defs[dd].is_highp = 1;
+                        defs[dd].is_depth_taint = 1;
+                    }
                 }
             } else if (is_fs && (strstr(st->fp_expr, "gl_FragCoord") || strstr(st->fp_expr, "dFdx") || strstr(st->fp_expr, "dFdy"))) {
                 defs[dd].is_highp = 1;
@@ -798,6 +814,13 @@ static int fs_opt_pass(Mx *e, char **decl_out, char **exit_out, int *out_medp) {
                 if (is_fs && mode == 3) {
                     if (fso_expr_unbounded(st->assign_rhs) || (st->assign_rhs[0] == 'c' && strchr(st->assign_rhs, '[')))
                         st->expr_unbounded = 1;
+                } else if (is_fs && mode == 4) {
+                    if (strstr(st->assign_rhs, "gl_FragCoord")) {
+                        defs[dd].is_highp = 1;
+                        defs[dd].is_depth_taint = 1;
+                    } else if (fso_expr_has_large_hex(st->assign_rhs)) {
+                        defs[dd].is_highp = 1;
+                    }
                 } else if (is_fs && strstr(st->assign_rhs, "gl_FragCoord")) {
                     defs[dd].is_highp = 1;
                 }
@@ -866,6 +889,45 @@ static int fs_opt_pass(Mx *e, char **decl_out, char **exit_out, int *out_medp) {
                         defs[dd].is_unbounded = 1;
                         changed = 1;
                     }
+                }
+            }
+        } else if (is_fs && mode == 4) {
+            for (int k = 0; k < nstmts; k++) {
+                FsoStmt *st = &stmts[k];
+                if (st->kind == FSO_FP) {
+                    int dd = st->dst[0];
+                    int has_recip = 0, has_dt = 0;
+                    for (int j = 0; j < st->nsrc; j++) {
+                        if (defs[st->src[j]].is_recip) has_recip = 1;
+                        if (defs[st->src[j]].is_depth_taint) has_dt = 1;
+                    }
+                    if (st->is_pred && defs[dd].copy_from >= 0 && defs[defs[dd].copy_from].is_depth_taint) has_dt = 1;
+                    if (has_recip || has_dt) {
+                        if (!st->force_highp_op) { st->force_highp_op = 1; changed = 1; }
+                        for (int j = 0; j < st->nsrc; j++) {
+                            if (!defs[st->src[j]].is_highp && !defs[st->src[j]].is_uint) {
+                                defs[st->src[j]].is_highp = 1;
+                                changed = 1;
+                            }
+                        }
+                    }
+                    if (has_dt && !st->fp_clamped) {
+                        if (!defs[dd].is_depth_taint) { defs[dd].is_depth_taint = 1; changed = 1; }
+                        if (!defs[dd].is_highp && !defs[dd].is_uint) { defs[dd].is_highp = 1; changed = 1; }
+                    }
+                } else if (st->kind == FSO_ASSIGN && st->ndst == 1) {
+                    int dd = st->dst[0];
+                    int has_recip = 0, has_dt = 0;
+                    for (int j = 0; j < st->nsrc; j++) {
+                        if (defs[st->src[j]].is_recip) has_recip = 1;
+                        if (defs[st->src[j]].is_depth_taint) has_dt = 1;
+                    }
+                    if (st->is_pred && defs[dd].copy_from >= 0) {
+                        if (defs[defs[dd].copy_from].is_recip) has_recip = 1;
+                        if (defs[defs[dd].copy_from].is_depth_taint) has_dt = 1;
+                    }
+                    if (has_recip && !defs[dd].is_recip) { defs[dd].is_recip = 1; defs[dd].is_highp = 1; changed = 1; }
+                    if (has_dt && !defs[dd].is_depth_taint) { defs[dd].is_depth_taint = 1; defs[dd].is_highp = 1; changed = 1; }
                 }
             }
         }

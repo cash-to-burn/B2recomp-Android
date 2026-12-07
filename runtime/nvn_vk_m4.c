@@ -118,7 +118,7 @@ static int fs_medp_mode(void) {
     if (m < 0) {
         const char *e = getenv("SSBU_VK_FS_MEDP");
 #ifdef __ANDROID__
-        m = e ? atoi(e) : 3;
+        m = e ? atoi(e) : 4;
 #else
         m = e ? atoi(e) : 2;
 #endif

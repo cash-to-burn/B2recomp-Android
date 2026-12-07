@@ -83,7 +83,6 @@ static void android_env_init(void) {
     setenv("SSBU_VK_GPUTIME", "0", 0);
     setenv("SSBU_VK_FLASHLOG", "0", 0);
     setenv("SSBU_PACE_HOLD", "0", 0);
-    setenv("SSBU_VK_SPLIT", "0", 0);
     setenv("SSBU_VK_NOHOLD", "0", 0);
     setenv("SSBU_VK_BARRIER", "1", 0);
     setenv("SSBU_OBJ_LOCKFREE", "1", 0);
