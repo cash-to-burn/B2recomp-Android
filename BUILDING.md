@@ -285,6 +285,72 @@ several per cent between batches an hour apart, more than most changes). Build B
 `python scripts/build_runtime.py --out=<folder>` (it reuses `build/obj`). The runner refuses to start while another
 game or a compiler is running (`--wait` waits instead); measure on a quiet machine.
 
+## Building for Android (`arm64-v8a`)
+
+The Android port cross-compiles the lifted game (`libgame.so`) and native runtime (`libmain.so`) on a Linux host using
+the Android NDK and packages them into `build-android/B2recomp.apk` with CLI Android SDK build-tools (no Android Studio
+or Gradle required).
+
+### Android prerequisites (Linux host)
+
+| Tool / Dependency | Expected path under `deps/` | Notes |
+|---|---|---|
+| Android NDK (r26+ / r27+) | `deps/android-ndk` (or `ANDROID_NDK`) | `aarch64-linux-android29-clang` / `clang++`, `llvm-strip` |
+| Android SDK build-tools & platform | `deps/android-sdk` | `build-tools/android-14/{aapt2,d8,zipalign,apksigner}` and `platforms/android-34/android.jar` |
+| JDK 11+, CMake, Ninja, Python 3.10+ | on `PATH` | `javac`, `keytool`, `cmake`, `ninja`, `python3` |
+| SDL3 source | `deps/SDL3-src` | Built to `deps/android/libSDL3.so` + `deps/android/SDL3/` |
+| glslang source | `deps/glslang-src` | Built to `deps/android/libssbu_glslang.so` |
+| Khronos Vulkan-Headers | `deps/Vulkan-Headers` | `include/vulkan/vulkan.h` & `vulkan_android.h` |
+| `bylaws/libadrenotools` (optional, for Turnip) | `deps/libadrenotools-src` | Clone with `--recursive`; built automatically by `build_runtime_android.py` into `libadrenotools.so` + hook `.so` libs |
+
+### Build & install steps
+
+1. **Prepare your dump and lift the game** (same Bayonetta 2 v1.2 dump as desktop; produces `targets/exefs/{main.elf,sdk.elf}`, `runtime/gen/*`, and `build/gen_eh/*.c`).
+2. **Build Android runtime dependencies (`libSDL3.so`, `libssbu_glslang.so`)** once:
+   ```sh
+   sh scripts/package/android_deps.sh
+   ```
+   *(For Snapdragon Mesa Turnip custom driver support, also clone `https://github.com/bylaws/libadrenotools.git --recursive` into `deps/libadrenotools-src`.)*
+3. **Compile lifted game objects for `arm64-v8a`**:
+   ```sh
+   TOOLCHAIN=android python3 scripts/compile_main.py
+   ```
+4. **Link `libgame.so` and `libmain.so`**:
+   ```sh
+   python3 scripts/build_runtime_android.py
+   ```
+   When iterating on `runtime/*.c` only (no lifted C changes), pass `--skip-so` to reuse `build-android/libgame.so` and
+   rebuild `libmain.so` in ~3 seconds.
+5. **Package and sign the APK**:
+   ```sh
+   python3 scripts/build_apk.py
+   ```
+   Produces `build-android/B2recomp.apk` with `android/res/` adaptive/legacy launcher icons, `libSDL3.so`,
+   `libssbu_glslang.so`, `libgame.so`, `libmain.so`, and (when built) `libadrenotools.so` + its hook libraries stored
+   uncompressed in `lib/arm64-v8a/`.
+6. **Install and deploy game files to your device**:
+   ```sh
+   adb install -r build-android/B2recomp.apk
+   ```
+   Copy `targets/exefs/main.elf`, `targets/exefs/sdk.elf`, and your extracted `romfs/` into `/sdcard/B2recomp/exefs/`
+   and `/sdcard/B2recomp/romfs/`, then launch **Bayonetta 2 Recomp** and grant "All files access" when prompted.
+
+### Android tuning & kill switches
+
+Runtime logs and performance telemetry are written to `/sdcard/B2recomp/build/play/stdout.txt`; compiled shader and
+pipeline caches are stored in `/data/data/org.b2recomp.app/cache/vk`.
+
+| Environment variable | Android default | Purpose |
+|---|---|---|
+| `SSBU_VK_FS_MEDP` | `4` | Fragment shader `mediump` (`4` balanced safe, `3` strict safe, `2` highp SSA, `0` off) |
+| `SSBU_VK_VS_OPT` | `1` | Straight-line vertex shader `highp` SSA + algebraic folding (`0` off) |
+| `SSBU_VK_SPLIT` | `250` | Mid-frame pass-boundary GPU submit draw threshold (max 2 splits/batch; `0` off) |
+| `SSBU_VK_TBDR` | `1` | TBDR `OP_DISCARD` / `DONT_CARE` pass lookahead (`0` off) |
+| `SSBU_VK_BC2ASTC` | `1` | BC1/BC3 → ASTC 4×4 hardware transcoding when GPU lacks native BCn (`0` CPU RGBA8 decode) |
+| `SSBU_VK_PRESENT_QUEUE` | `1` | Dedicated present queue when GPU exposes ≥ 2 queues (`0` force shared queue) |
+| `SSBU_VK_GPL` | `2` | Graphics pipeline libraries on Vulkan 1.3 drivers such as Turnip (`0` whole pipelines) |
+| `RECOMPS_CINE_SYNC` | `1` | Real-time cutscene A/V clock catch-up (`0` off) |
+
 ## Troubleshooting
 
 - `missing Python packages: pip install ...`: install what it names, with the same Python that runs `setup.py`.

@@ -3,9 +3,9 @@
 *by [K0NL](https://github.com/K0NL)*
 
 **B2recomp** (short for *Bayonetta 2 Recompiled*) is an unofficial static recompilation of *Bayonetta 2* (Nintendo
-Switch) for Windows. It translates the Switch version's AArch64 program code to C **on your own PC**, from **your own**
-legally dumped copy of the game, and runs it natively on Windows with a re-implemented system layer (threads, file
-system, audio, input, and the NVN graphics API on Vulkan).
+Switch) for Windows, Linux, and Android (`arm64-v8a`). It translates the Switch version's AArch64 program code to C
+**on your own PC**, from **your own** legally dumped copy of the game, and runs it natively with a re-implemented
+system layer (threads, file system, audio, input, and the NVN graphics API on Vulkan).
 
 It is not an emulator (no CPU interpreter, no JIT) and it is **not a way to get the game**.
 
@@ -30,6 +30,7 @@ Measured on the developer's PC (Windows 11, 16 threads, a Vulkan 1.3 GPU):
 | PlayStation / Xbox button pictures (with the prompt mod) | with Face buttons by printed letter they follow the printed letters, the action prompts in play included (tested with a DualSense) |
 | Later chapters | being played and tested |
 | Other PCs and GPUs | run by players on AMD Radeon cards (RX 560 to RX 9070 XT), on Windows 10 and on handheld PCs; fixes for their reports are in v0.2.1 to v0.2.6 and v0.3.4 |
+| Android (`arm64-v8a`, Vulkan 1.1+) | playable on ARM Mali-G76 MC4 (~28–45 fps gameplay at 1.0x / up to ~57 fps at 0.5x, 26–30 fps sustained cutscenes at 0.5x with exact A/V lip-sync); Snapdragon (Adreno + Mesa Turnip via `libadrenotools`) supported |
 
 Expect bugs. Builds are compared with a scripted test run (`python scripts/bench.py`, see [BUILDING.md](BUILDING.md)).
 
@@ -164,8 +165,42 @@ It is one command with resumable steps; about **5 minutes** on a 16-thread PC an
 `build\launcher.exe` (the same launcher as `B2recomp.exe`; `scripts\play.ps1` starts the game from a console). Details,
 options, measured times and troubleshooting: [BUILDING.md](BUILDING.md).
 
-`targets/`, `build/` and `cache/` (and the generated files in `runtime/gen/`) hold material made from your copy of
-the game. They are ignored by git: never commit, upload or share them.
+`targets/`, `build/`, `build-android/` and `cache/` (and the generated files in `runtime/gen/`) hold material made from
+your copy of the game. They are ignored by git: never commit, upload or share them.
+
+## Android port (`arm64-v8a`)
+
+This branch includes a native Android port built as an installable APK (`build-android/B2recomp.apk`) targeting
+**Android 10+ (API 29+)** on **64-bit ARM (`arm64-v8a`)** with **Vulkan 1.1+**.
+
+### Features
+- **Pre-launch configuration menu**: choose resolution scale (`0.50x`–`1.00x`+), present mode (`fifo` / `mailbox` /
+  `immediate`), aspect ratio, async shader skip, FPS overlay, and custom Vulkan GPU driver packages.
+- **Controls**: on-screen touch controls with automatic hiding whenever a physical Bluetooth or USB gamepad is connected.
+- **Custom Vulkan drivers (Mesa Turnip)**: load custom `.zip` / `.adpkg` / `.so` drivers on Snapdragon devices via
+  bundled [`libadrenotools`](https://github.com/bylaws/libadrenotools) (with automatic fallback to the system driver if
+  initialization fails).
+- **Mobile GPU & A/V sync optimizations**:
+  - Balanced safe `mediump` (`fp16`) fragment shader pass (`SSBU_VK_FS_MEDP=4`) and straight-line `highp` vertex shader
+    SSA/algebraic optimization (`SSBU_VK_VS_OPT=1`).
+  - Hardware BC1/BC3 → ASTC 4×4 texture transcoding (`SSBU_VK_BC2ASTC=1`) on GPUs without native BCn compression (and
+    native BC1–BC7 when exposed, e.g. Mesa Turnip).
+  - Dedicated present queue (when the GPU exposes ≥ 2 queues), mid-frame pass-boundary GPU kickstart
+    (`SSBU_VK_SPLIT=250`), TBDR `LOAD_OP`/`STORE_OP` pass lookahead, zero-drain circular stream ring, and real-time
+    cutscene A/V clock synchronization (`RECOMPS_CINE_SYNC=1`).
+
+### On-device layout (`/sdcard/B2recomp/`)
+After building and installing `B2recomp.apk` (see [BUILDING.md](BUILDING.md#building-for-android-arm64-v8a)), copy your
+own converted files onto the device:
+
+```
+/sdcard/B2recomp/exefs/main.elf    converted from your own Bayonetta 2 v1.2 dump
+/sdcard/B2recomp/exefs/sdk.elf     converted from your own Bayonetta 2 v1.2 dump
+/sdcard/B2recomp/romfs/            your extracted Bayonetta 2 v1.2 RomFS
+/sdcard/B2recomp/drivers/          optional: custom Turnip .zip / .adpkg / .so drivers
+/sdcard/B2recomp/userdata/         saves (created automatically)
+/sdcard/B2recomp/build/play/stdout.txt   runtime log & telemetry
+```
 
 ## Credits and licence
 

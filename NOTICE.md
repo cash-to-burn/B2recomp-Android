@@ -25,9 +25,12 @@ AI helped in reverse engineering the game, with Ghidra and the open-source proje
 | `runtime/mx_translate.c`, `runtime/nnalbum.c`, `runtime/nnapplet.c`, `runtime/nnnet_c4a.inc`, ... (via ssbu-recomp) | Behaviour described after suyu sources, cited in comments as `[suyu] <file>` | GPL-3.0-or-later (suyu) | — |
 | `runtime/tex_decode.c` (via ssbu-recomp) | Tables from the Khronos Data Format Specification (BCn / ASTC) | Specification | — |
 
-Our own files (everything else: `scripts/`, `launcher/`, `tests/`, `lifter/regcache.py`, `lifter/sdklift.py`,
-`runtime/gen/make_gen.py`, new runtime files) are under the same licence. `scripts/setup.py` follows the structure of
-ssbu-recomp's `scripts/setup.py` (resumable steps, state file, logs).
+Our own files (everything else: `scripts/`, `launcher/`, `android/`, `tests/`, `lifter/regcache.py`, `lifter/sdklift.py`,
+`runtime/gen/make_gen.py`, `runtime/mx_fs_opt.c`, new runtime files) are under the same licence. `scripts/setup.py` follows
+the structure of ssbu-recomp's `scripts/setup.py` (resumable steps, state file, logs). The Android (`arm64-v8a`) port
+adds the Android activity, pre-launch settings UI, touch controls, custom Vulkan driver manager, mobile GPU shader/TBDR
+optimizations, and APK packaging scripts (`android/`, `scripts/build_runtime_android.py`, `scripts/build_apk.py`,
+`scripts/package/android_deps.sh`).
 
 ## Public sources cited for values in the runtime
 
@@ -56,6 +59,8 @@ No code is copied from these; they are named in comments as the source of number
 | glslang (built into `ssbu_glslang.dll`) | 16.6.0 | BSD-3-Clause, Apache-2.0 and others (see its LICENSE.txt) |
 | LLVM / clang (optional MSVC build, `--toolchain msvc`) | 9.0.0 | Apache-2.0 with LLVM exception |
 | Python packages: lz4, Pillow, (self-test) unicorn, capstone | — | BSD / HPND / GPL-2.0 / BSD |
+| [libadrenotools](https://github.com/bylaws/libadrenotools) & [liblinkernsbypass](https://github.com/bylaws/liblinkernsbypass) by Billy Laws (optional Android custom Vulkan / Mesa Turnip driver loader, built into `libadrenotools.so` and hook `.so` libs) | git HEAD | BSD-2-Clause (Copyright 2021 Billy Laws) |
+| Android NDK & Android SDK build-tools (`aapt2`, `d8`, `zipalign`, `apksigner`, `android.jar`) | NDK r27 / API 29–34 | Apache-2.0 / NDK & Android SDK licences |
 
 The game is never distributed in any form: every player builds it locally with `scripts/setup.py`. The **builder
 package** (`scripts/make_package.py`) contains this source plus the tools above in `deps\` (llvm-mingw trimmed to x86_64,

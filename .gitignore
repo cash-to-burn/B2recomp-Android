@@ -78,8 +78,7 @@
 !/scripts/build_runtime_android.py
 !/scripts/build_apk.py
 !/android/AndroidManifest.xml
-!/android/java/org/b2recomp/app/B2recompActivity.java
-!/android/java/org/b2recomp/app/TouchControlsView.java
+!/android/java/org/b2recomp/app/*.java
 !/scripts/play.sh
 !/scripts/report.sh
 !/scripts/toolchain.py
