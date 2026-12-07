@@ -68,6 +68,8 @@ static int vk_gpl_mode(void) { static int m = -1; if (m < 0) { const char *e = g
 /* ---------------------------------------------------------------- device features */
 static void vkd_device_info(VkDeviceCreateInfo *di, const VkExtensionProperties *dext, uint32_t ndext) {
     void **tail;
+    memset(&D, 0, sizeof D);
+    uint32_t eff_api = V.props.apiVersion < V.api_version ? V.props.apiVersion : V.api_version;
     vkGetPhysicalDeviceFeatures2 = vk_sym("vkGetPhysicalDeviceFeatures2");
     if (!vkGetPhysicalDeviceFeatures2) vkGetPhysicalDeviceFeatures2 = vk_sym("vkGetPhysicalDeviceFeatures2KHR");
     vkGetPhysicalDeviceFormatProperties = vk_sym("vkGetPhysicalDeviceFormatProperties");
@@ -76,18 +78,18 @@ static void vkd_device_info(VkDeviceCreateInfo *di, const VkExtensionProperties 
     D.debug = getenv("SSBU_VK_DEBUG") && atoi(getenv("SSBU_VK_DEBUG"));
     D.f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     tail = &D.f2.pNext;
-    if (V.props.apiVersion >= VK_API_VERSION_1_2) {
+    if (eff_api >= VK_API_VERSION_1_2) {
         D.f11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
         D.f12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
         *tail = &D.f11; D.f11.pNext = &D.f12; tail = &D.f12.pNext;
     }
-    if (V.props.apiVersion >= VK_API_VERSION_1_3) {
+    if (eff_api >= VK_API_VERSION_1_3) {
         D.f13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
         *tail = &D.f13; tail = &D.f13.pNext;
     }
     D.exts[D.next++] = "VK_KHR_swapchain";
 #define EXT(flag, name, st, stype) if (has_name(dext, ndext, name)) { D.flag = 1; D.exts[D.next++] = name; D.st.sType = stype; *tail = &D.st; tail = &D.st.pNext; }
-    if (V.props.apiVersion < VK_API_VERSION_1_3) {
+    if (eff_api < VK_API_VERSION_1_3) {
         EXT(has_dyn_render, "VK_KHR_dynamic_rendering", dr, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES)
         EXT(has_eds1, "VK_EXT_extended_dynamic_state", eds1, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT)
         EXT(has_eds2, "VK_EXT_extended_dynamic_state2", eds2, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT)
@@ -132,8 +134,8 @@ static void vkd_device_info(VkDeviceCreateInfo *di, const VkExtensionProperties 
            (unsigned)V.props.limits.maxDescriptorSetStorageBuffersDynamic,
            (unsigned)V.props.limits.maxDescriptorSetUniformBuffersDynamic,
            (unsigned)V.props.limits.maxUniformBufferRange);
-    D.has_dyn_render = (V.props.apiVersion >= VK_API_VERSION_1_3 && D.f13.dynamicRendering) || (D.has_dyn_render && D.dr.dynamicRendering);
-    D.has_eds1 = (V.props.apiVersion >= VK_API_VERSION_1_3 && D.f13.dynamicRendering) || (D.has_eds1 && D.eds1.extendedDynamicState && D.has_eds2 && D.eds2.extendedDynamicState2);
+    D.has_dyn_render = (eff_api >= VK_API_VERSION_1_3 && D.f13.dynamicRendering) || (D.has_dyn_render && D.dr.dynamicRendering);
+    D.has_eds1 = (eff_api >= VK_API_VERSION_1_3 && D.f13.dynamicRendering) || (D.has_eds1 && D.eds1.extendedDynamicState && D.has_eds2 && D.eds2.extendedDynamicState2);
     D.has_vids = D.has_vids && D.vids.vertexInputDynamicState; D.has_cbc = D.has_cbc && D.cbc.customBorderColors && D.cbc.customBorderColorWithoutFormat;
     D.has_pv = D.has_pv && D.pv.provokingVertexLast; D.has_iu8 = D.has_iu8 && D.iu8.indexTypeUint8; D.has_plr = D.has_plr && D.plr.primitiveTopologyListRestart;
     /* session 4: blend / mask / polygon / multisample state out of the pipeline key, only when the GPU has ALL of these (else all stay in the key) */
@@ -7255,7 +7257,10 @@ static void vkd_init(void) {
                  vkCmdSetDepthBiasEnable && vkCmdSetPrimitiveRestartEnable && vkCmdSetRasterizerDiscardEnable;
     R.vi_attr_dirty = 1; R.vi_desc_ok = 0;
     D.has_gpl = D.has_gpl && D.has_dyn_render && D.has_eds1;
-    vkCmdSetVertexInputEXT = (PFN_vkCmdSetVertexInputEXT)vkGetDeviceProcAddr(V.device, "vkCmdSetVertexInputEXT");
+    if (D.has_vids) {
+        vkCmdSetVertexInputEXT = (PFN_vkCmdSetVertexInputEXT)vkGetDeviceProcAddr(V.device, "vkCmdSetVertexInputEXT");
+        if (!vkCmdSetVertexInputEXT) { D.has_vids = 0; D.has_gpl = 0; }
+    }
     if (D.has_push) { vkCmdPushDescriptorSetKHR = (PFN_vkCmdPushDescriptorSetKHR)vkGetDeviceProcAddr(V.device, "vkCmdPushDescriptorSetKHR"); if (!vkCmdPushDescriptorSetKHR) D.has_push = 0; }
     if (D.has_eds3) {
 #define X3(n) n = (PFN_##n)vkGetDeviceProcAddr(V.device, #n); if (!n) vkd_fail("the device has VK_EXT_extended_dynamic_state3 but no " #n);

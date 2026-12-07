@@ -115,6 +115,49 @@ def build_glslang_so():
     return glsl_so
 
 
+def build_adrenotools_libs():
+    src = os.path.join(toolchain.DEPS, 'libadrenotools-src')
+    bld = os.path.join(toolchain.DEPS, 'android', 'build', 'libadrenotools')
+    dst_dir = os.path.join(toolchain.DEPS, 'android')
+    mapping = [
+        ('libadrenotools.so', os.path.join(bld, 'libadrenotools.so')),
+        ('libhook_impl.so', os.path.join(bld, 'src', 'hook', 'libhook_impl.so')),
+        ('libmain_hook.so', os.path.join(bld, 'src', 'hook', 'libmain_hook.so')),
+        ('libfile_redirect_hook.so', os.path.join(bld, 'src', 'hook', 'libfile_redirect_hook.so')),
+        ('libgsl_alloc_hook.so', os.path.join(bld, 'src', 'hook', 'libgsl_alloc_hook.so')),
+    ]
+    out_paths = [os.path.join(dst_dir, name) for name, _ in mapping]
+    if all(os.path.exists(p) for p in out_paths):
+        return out_paths
+    if not os.path.exists(os.path.join(src, 'CMakeLists.txt')):
+        return []
+    if not all(os.path.exists(built) for _, built in mapping):
+        ndk_tc = os.path.join(toolchain.DEPS, 'android-ndk', 'build', 'cmake', 'android.toolchain.cmake')
+        code, out = run([
+            'cmake', '-S', src, '-B', bld, '-G', 'Ninja',
+            '-DCMAKE_TOOLCHAIN_FILE=' + ndk_tc,
+            '-DANDROID_ABI=arm64-v8a',
+            '-DANDROID_PLATFORM=android-29',
+            '-DANDROID_STL=c++_static',
+            '-DBUILD_SHARED_LIBS=ON',
+            '-DCMAKE_BUILD_TYPE=Release',
+            '-DCMAKE_SHARED_LINKER_FLAGS=-Wl,-z,max-page-size=16384',
+        ])
+        if code:
+            print('libadrenotools cmake failed:\n%s' % out[-2000:])
+            return []
+        code, out = run(['ninja', '-C', bld])
+        if code:
+            print('libadrenotools build failed:\n%s' % out[-2000:])
+            return []
+    for name, built in mapping:
+        dst = os.path.join(dst_dir, name)
+        shutil.copy2(built, dst)
+        if os.path.exists(STRIP):
+            run([STRIP, '--strip-debug', dst])
+    return out_paths
+
+
 def main():
     jobs = next((int(a[7:]) for a in sys.argv[1:] if a.startswith('--jobs=')), 16)
     for a in sys.argv[1:]:
@@ -142,7 +185,8 @@ def main():
         return 0
     sdl_so = os.path.join(toolchain.DEPS, 'android', 'libSDL3.so')
     glsl_so = build_glslang_so()
-    for dep in (sdl_so, glsl_so):
+    adreno_sos = build_adrenotools_libs()
+    for dep in [sdl_so, glsl_so] + adreno_sos:
         if os.path.exists(dep):
             shutil.copy2(dep, os.path.join(OUT, os.path.basename(dep)))
     code, out = run(CC + ['-shared', '-flto=thin', '-Wl,-Bsymbolic-functions', '-Wl,-soname,libmain.so', '-Wl,-z,max-page-size=16384'] +

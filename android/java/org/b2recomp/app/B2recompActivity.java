@@ -152,6 +152,8 @@ public class B2recompActivity extends SDLActivity {
         } catch (InterruptedException ignored) {
         }
         PreLaunchMenuView.LaunchConfig cfg = mChosenConfig;
+        String nativeLibDir = getApplicationInfo() != null ? getApplicationInfo().nativeLibraryDir : "";
+        SDLActivity.nativeSetenv("SSBU_VK_HOOK_DIR", nativeLibDir != null ? nativeLibDir : "");
         if (cfg != null) {
             if (cfg.useCustomDriver && cfg.customDriverSoPath != null && !cfg.customDriverSoPath.isEmpty()) {
                 SDLActivity.nativeSetenv("SSBU_VK_DRIVER", cfg.customDriverSoPath);

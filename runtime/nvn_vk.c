@@ -26,6 +26,8 @@
 /* Session 2: the Khronos headers (reference\upstream\Vulkan-Headers\include, -I in build.py) replace our own vk_min.h subset. */
 #ifdef _WIN32
 #define VK_USE_PLATFORM_WIN32_KHR
+#elif defined(__ANDROID__)
+#define VK_USE_PLATFORM_ANDROID_KHR
 #endif
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
@@ -119,6 +121,7 @@ static struct {
     VkDebugUtilsMessengerEXT messenger;
     VkPhysicalDevice gpu;
     VkPhysicalDeviceProperties props;
+    uint32_t api_version;
     uint32_t family, present_family;
     VkDevice device;
     VkQueue queue, present_queue;
@@ -313,10 +316,13 @@ static int vk_try_fallback_to_system(const char *step, VkResult r) {
     else snprintf(reason, sizeof reason, "%s failed", step);
     if (V.surface && V.instance && vkDestroySurfaceKHR) { vkDestroySurfaceKHR(V.instance, V.surface, NULL); V.surface = 0; }
     if (V.instance && vkDestroyInstance) { vkDestroyInstance(V.instance, NULL); V.instance = NULL; }
+    V.gpu = NULL; V.device = NULL; V.loader = NULL;
     vk_custom_driver_fallback(reason);
+#ifndef __ANDROID__
     SDL_Vulkan_UnloadLibrary();
     SDL_SetHint(SDL_HINT_VULKAN_LIBRARY, "libvulkan.so");
     SDL_Vulkan_LoadLibrary(NULL);
+#endif
     return 1;
 }
 #endif
@@ -368,6 +374,17 @@ retry_with_system_driver:
     exts[next++] = "VK_KHR_surface"; exts[next++] = "VK_KHR_win32_surface";
     if (!has_name(iext, niext, "VK_KHR_surface") || !has_name(iext, niext, "VK_KHR_win32_surface")) { printf("nvn_vk: the Vulkan loader has no VK_KHR_surface / VK_KHR_win32_surface\n"); fflush(stdout); ExitProcess(5); }
     if (has_name(iext, niext, "VK_EXT_swapchain_colorspace")) exts[next++] = "VK_EXT_swapchain_colorspace";      /* [Recomps#1] finding 147: the HDR colour spaces */
+#elif defined(__ANDROID__)
+    {
+        static const char *const ae[2] = {"VK_KHR_surface", "VK_KHR_android_surface"};
+        for (int i = 0; i < 2; i++) {
+            if (!has_name(iext, niext, ae[i])) {
+                if (vk_try_fallback_to_system(ae[i], VK_ERROR_EXTENSION_NOT_PRESENT)) goto retry_with_system_driver;
+                printf("nvn_vk: the Vulkan loader has no %s\n", ae[i]); fflush(stdout); ExitProcess(5);
+            }
+            exts[next++] = ae[i];
+        }
+    }
 #else
     {   /* [Recomps#1] Linux: the surface extensions SDL needs for its window (VK_KHR_surface + xlib / xcb / wayland) */
         Uint32 n = 0;
@@ -398,6 +415,7 @@ retry_with_system_driver:
     VkApplicationInfo app;
     memset(&app, 0, sizeof app);
     app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO; app.pApplicationName = "ssbu-native"; app.pEngineName = "nvn_vk"; app.apiVersion = loader_version < VK_API_VERSION_1_3 ? loader_version : VK_API_VERSION_1_3;
+    V.api_version = app.apiVersion;
     VkInstanceCreateInfo ici;
     memset(&ici, 0, sizeof ici);
     ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO; ici.pApplicationInfo = &app;
@@ -434,6 +452,32 @@ retry_with_system_driver:
     si.sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR; si.hinstance = GetModuleHandleA(NULL); si.hwnd = hwnd;
     r = vkCreateWin32SurfaceKHR(V.instance, &si, NULL, &V.surface);
     if (r != VK_SUCCESS) vk_fatal("vkCreateWin32SurfaceKHR", r);
+#elif defined(__ANDROID__)
+    {
+        /* Create Android surface directly via our own V.instance so libadrenotools's isolated libvulkan.so
+         * instance is never passed into SDL3's separate system libvulkan.so loader. */
+        struct ANativeWindow *anw = (struct ANativeWindow *)SDL_GetPointerProperty(
+            SDL_GetWindowProperties((SDL_Window *)hwnd), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, NULL);
+        PFN_vkCreateAndroidSurfaceKHR fn_create_surf = (PFN_vkCreateAndroidSurfaceKHR)vkGetInstanceProcAddr(V.instance, "vkCreateAndroidSurfaceKHR");
+        if (anw && fn_create_surf) {
+            VkAndroidSurfaceCreateInfoKHR asi;
+            memset(&asi, 0, sizeof asi);
+            asi.sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR;
+            asi.window = anw;
+            r = fn_create_surf(V.instance, &asi, NULL, &V.surface);
+            if (r != VK_SUCCESS) {
+                if (vk_try_fallback_to_system("vkCreateAndroidSurfaceKHR", r)) goto retry_with_system_driver;
+                vk_fatal("vkCreateAndroidSurfaceKHR", r);
+            }
+            printf("nvn_vk: surface created directly from ANativeWindow (video driver %s)\n", SDL_GetCurrentVideoDriver());
+        } else {
+            if (!SDL_Vulkan_CreateSurface((SDL_Window *)hwnd, V.instance, NULL, &V.surface)) {
+                if (vk_try_fallback_to_system("SDL_Vulkan_CreateSurface", VK_ERROR_SURFACE_LOST_KHR)) goto retry_with_system_driver;
+                printf("nvn_vk: SDL_Vulkan_CreateSurface failed: %s\n", SDL_GetError()); fflush(stdout); ExitProcess(5);
+            }
+            printf("nvn_vk: surface from SDL (video driver %s)\n", SDL_GetCurrentVideoDriver());
+        }
+    }
 #else
     if (!SDL_Vulkan_CreateSurface((SDL_Window *)hwnd, V.instance, NULL, &V.surface)) {
         if (vk_try_fallback_to_system("SDL_Vulkan_CreateSurface", VK_ERROR_SURFACE_LOST_KHR)) goto retry_with_system_driver;

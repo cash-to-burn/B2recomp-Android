@@ -27,6 +27,7 @@ ZIPALIGN = os.path.join(BUILD_TOOLS, 'zipalign')
 APKSIGNER = os.path.join(BUILD_TOOLS, 'apksigner')
 
 LIBS = ('libSDL3.so', 'libssbu_glslang.so', 'libgame.so', 'libmain.so')
+OPTIONAL_LIBS = ('libadrenotools.so', 'libhook_impl.so', 'libmain_hook.so', 'libfile_redirect_hook.so', 'libgsl_alloc_hook.so')
 
 
 def run(cmd):
@@ -50,13 +51,19 @@ def main():
     os.makedirs(classes_dir, exist_ok=True)
     os.makedirs(gen_java_dir, exist_ok=True)
 
-    # 1. Link AndroidManifest.xml with aapt2 to produce base APK and R.java
+    # 1. Compile Android resources (if present) and link AndroidManifest.xml with aapt2
     unsigned_apk = os.path.join(APK_WORK, 'unaligned.apk')
-    run([AAPT2, 'link',
-         '-o', unsigned_apk,
-         '-I', ANDROID_JAR,
-         '--manifest', os.path.join(APP_DIR, 'AndroidManifest.xml'),
-         '--java', gen_java_dir])
+    link_cmd = [AAPT2, 'link',
+                '-o', unsigned_apk,
+                '-I', ANDROID_JAR,
+                '--manifest', os.path.join(APP_DIR, 'AndroidManifest.xml'),
+                '--java', gen_java_dir]
+    res_dir = os.path.join(APP_DIR, 'res')
+    if os.path.isdir(res_dir):
+        res_zip = os.path.join(APK_WORK, 'compiled_res.zip')
+        run([AAPT2, 'compile', '--dir', res_dir, '-o', res_zip])
+        link_cmd.append(res_zip)
+    run(link_cmd)
 
     # 2. Compile SDL3 Java classes + B2recompActivity.java + R.java
     java_files = (
@@ -76,6 +83,10 @@ def main():
         for lib in LIBS:
             # Store native libraries uncompressed so Android can mmap them directly
             zf.write(os.path.join(OUT, lib), 'lib/arm64-v8a/' + lib, compress_type=zipfile.ZIP_STORED)
+        for lib in OPTIONAL_LIBS:
+            p = os.path.join(OUT, lib)
+            if os.path.isfile(p):
+                zf.write(p, 'lib/arm64-v8a/' + lib, compress_type=zipfile.ZIP_STORED)
 
     # 5. Zipalign (page-align uncompressed .so files)
     aligned_apk = os.path.join(APK_WORK, 'aligned.apk')

@@ -586,6 +586,7 @@ static SDL_Window *window_create(void) {
 #endif
     printf("display: window %s, client %dx%d (graphics.ini; SDL3 video driver %s)\n", go->window_mode == 2 ? "fullscreen" : go->window_mode ? "borderless" : "windowed",
            cw, ch, SDL_GetCurrentVideoDriver() ? SDL_GetCurrentVideoDriver() : "?");
+#ifndef __ANDROID__
     {
         const char *custom_vk = vk_custom_driver_path();
         if (custom_vk) {
@@ -602,7 +603,9 @@ static SDL_Window *window_create(void) {
             }
         }
     }
+#endif
     SDL_Window *w = SDL_CreateWindow(g_title, cw, ch, fl);
+#ifndef __ANDROID__
     if (!w && vk_custom_driver_path()) {
         vk_custom_driver_fallback(SDL_GetError());
         SDL_Vulkan_UnloadLibrary();
@@ -610,6 +613,7 @@ static SDL_Window *window_create(void) {
         SDL_Vulkan_LoadLibrary(NULL);
         w = SDL_CreateWindow(g_title, cw, ch, fl);
     }
+#endif
     if (!w) { printf("display: SDL_CreateWindow failed: %s\n", SDL_GetError()); fflush(stdout); _exit(1); }
 #ifdef __ANDROID__
     for (int tries = 0; tries < 25; tries++) {

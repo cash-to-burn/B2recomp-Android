@@ -161,3 +161,4 @@
 
 # added from me
 GAME_DATA/
+!/android/res/**

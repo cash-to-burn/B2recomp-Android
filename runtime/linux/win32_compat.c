@@ -782,7 +782,8 @@ static void vk_preload_companion_libs(const char *main_so) {
     struct dirent *de;
     while ((de = readdir(d)) != NULL) {
         size_t len = strlen(de->d_name);
-        if (len < 4 || strcmp(de->d_name + len - 3, ".so") != 0) continue;
+        int is_so = (len >= 4 && strcmp(de->d_name + len - 3, ".so") == 0) || (strstr(de->d_name, ".so.") != NULL);
+        if (!is_so) continue;
         if (!strcmp(de->d_name, main_base)) continue;
         char full[PATH_MAX];
         snprintf(full, sizeof full, "%s/%s", dir, de->d_name);
@@ -793,12 +794,82 @@ static void vk_preload_companion_libs(const char *main_so) {
     fflush(stdout);
 }
 
+#ifdef __ANDROID__
+typedef void *(*pfn_adrenotools_open_libvulkan_t)(int dlopenMode, int featureFlags, const char *tmpLibDir,
+                                                  const char *hookLibDir, const char *customDriverDir,
+                                                  const char *customDriverName, const char *fileRedirectDir,
+                                                  void **userMappingHandle);
+static void *vk_open_via_adrenotools(const char *custom, const char *drv_name) {
+    const char *hook_dir = getenv("SSBU_VK_HOOK_DIR");
+    if (!hook_dir || !*hook_dir) {
+        printf("vk_driver: SSBU_VK_HOOK_DIR not set; cannot use libadrenotools\n");
+        fflush(stdout);
+        return NULL;
+    }
+    void *at = dlopen("libadrenotools.so", RTLD_NOW);
+    if (!at) {
+        printf("vk_driver: libadrenotools.so not available (%s)\n", dlerror());
+        fflush(stdout);
+        return NULL;
+    }
+    pfn_adrenotools_open_libvulkan_t fn_open = (pfn_adrenotools_open_libvulkan_t)dlsym(at, "adrenotools_open_libvulkan");
+    if (!fn_open) {
+        printf("vk_driver: libadrenotools.so missing adrenotools_open_libvulkan\n");
+        fflush(stdout);
+        return NULL;
+    }
+    /* adrenotools_open_libvulkan concatenates customDriverDir + customDriverName directly,
+     * so customDriverDir MUST end with '/'. */
+    char dir_buf[PATH_MAX];
+    const char *slash = strrchr(custom, '/');
+    const char *lib_name = slash ? slash + 1 : custom;
+    const char *env_dir = getenv("SSBU_VK_DRIVER_DIR");
+    if (slash) {
+        size_t dlen = (size_t)(slash - custom) + 1;
+        if (dlen >= sizeof dir_buf) dlen = sizeof dir_buf - 1;
+        memcpy(dir_buf, custom, dlen);
+        dir_buf[dlen] = 0;
+    } else if (env_dir && *env_dir) {
+        size_t dlen = strlen(env_dir);
+        snprintf(dir_buf, sizeof dir_buf, "%s%s", env_dir, (dlen > 0 && env_dir[dlen - 1] == '/') ? "" : "/");
+    } else {
+        return NULL;
+    }
+    printf("vk_driver: loading custom Vulkan driver '%s' via libadrenotools (hookDir=%s, driverDir=%s, lib=%s)\n",
+           (drv_name && *drv_name) ? drv_name : custom, hook_dir, dir_buf, lib_name);
+    fflush(stdout);
+    /* ADRENOTOOLS_DRIVER_CUSTOM = 1 << 0; tmpLibDir = NULL (memfd on Android 10+/API 29+) */
+    void *h = fn_open(RTLD_NOW, 1, NULL, hook_dir, dir_buf, lib_name, NULL, NULL);
+    if (!h) {
+        const char *err = dlerror();
+        printf("vk_driver: adrenotools_open_libvulkan returned NULL (%s); trying direct dlopen fallback\n", err ? err : "no dlerror");
+        fflush(stdout);
+        return NULL;
+    }
+    pfn_vkGetInstanceProcAddr_t gipa = (pfn_vkGetInstanceProcAddr_t)dlsym(h, "vkGetInstanceProcAddr");
+    if (!gipa) {
+        printf("vk_driver: adrenotools handle missing vkGetInstanceProcAddr; trying direct dlopen fallback\n");
+        fflush(stdout);
+        return NULL;
+    }
+    g_vk_custom_handle = h;
+    g_vk_custom_gipa = gipa;
+    printf("vk_driver: custom Vulkan driver loaded via libadrenotools (handle=%p, vkGetInstanceProcAddr=%p)\n", h, (void *)gipa);
+    fflush(stdout);
+    return h;
+}
+#endif
+
 static void *vk_open_driver(const char *default_so, int flags) {
     const char *custom = vk_custom_driver_path();
     if (custom) {
         if (g_vk_custom_handle) return g_vk_custom_handle;
-        vk_preload_companion_libs(custom);
         const char *drv_name = getenv("SSBU_VK_DRIVER_NAME");
+#ifdef __ANDROID__
+        void *ah = vk_open_via_adrenotools(custom, drv_name);
+        if (ah) return ah;
+#endif
+        vk_preload_companion_libs(custom);
         printf("vk_driver: loading custom Vulkan driver '%s' from %s\n", (drv_name && *drv_name) ? drv_name : custom, custom);
         fflush(stdout);
         void *h = dlopen(custom, flags | RTLD_NOW);
