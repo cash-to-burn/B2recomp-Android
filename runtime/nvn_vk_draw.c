@@ -507,7 +507,11 @@ static struct { int n, fight, last_what; uint8_t kind[PT_MAX]; LONG64 d0; } g_pt
  * libraries; made = compiled at the draw or waited for; newsig = the pass signature (render-target formats) was new. */
 static LONG64 g_fu_fr_n, g_fu_fr_linked, g_fu_fr_made, g_fu_fr_tk, g_fu_fr_newsig;
 static LONG64 g_fu_frames, g_fu_total, g_fu_linked, g_fu_made, g_fu_newsig, g_fu_tk, g_fu_slow, g_fu_fight_frames, g_fu_fight_slow, g_fu_slow_tex;
+#ifdef __ANDROID__
+#define VK_SPLIT_DEFAULT 250
+#else
 #define VK_SPLIT_DEFAULT 0
+#endif
 static LONG64 g_tl_t0, g_tl_first, g_tl_last, g_tl_sum[8], g_tl_n;      /* sums: 0 first submission, 1 last submission, 2 present job, 3 fence waits (count), 4 fence wait ticks, 5 end of a fence wait after the batch start */
 void nvn_front_done_moved(void);                   /* nvn_gl.c (finding 138): R.done moved, a game thread may wait for it */
 static void slot_wait(Slot *s) {
@@ -2169,7 +2173,7 @@ typedef struct { const uint8_t *data; size_t len, off; const uint8_t *call_blob;
 static ReplayBatch g_rbatch;
 static ReplayCur g_rstack[9];
 static int g_rdepth;
-static LONG64 g_tbdr_discard_ops, g_tbdr_load_dc, g_tbdr_store_dc, g_tbdr_splits_saved, g_tbdr_maysplit;
+static LONG64 g_tbdr_discard_ops, g_tbdr_load_clear, g_tbdr_load_dc, g_tbdr_store_dc, g_tbdr_splits_saved, g_tbdr_maysplit;
 static int tbdr_on(void) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("SSBU_VK_TBDR"); on = !(e && !atoi(e)); }
@@ -2287,7 +2291,18 @@ static const Cmd *la_next_cmd(ReplayCur *st, int *psp, int *pbidx, int *hit_limi
     }
     return NULL;
 }
-static void pass_lookahead(int pass_w, int pass_h, int *out_uses_d, int *out_uses_s, uint32_t *out_store_dc, int *out_may_split) {
+static void rs_rect_ex(int *x, int *y, int *w, int *h, float sx, float sy);
+static int la_scissor_full(int have_sc, const int sc[4], int pw, int ph, int prs, float psx, float psy) {
+    if (!have_sc) return 1;
+    int x = sc[0], y = sc[1], w = sc[2], h = sc[3];
+    if (prs) rs_rect_ex(&x, &y, &w, &h, psx, psy);
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (w > pw - x) w = pw - x;
+    if (h > ph - y) h = ph - y;
+    return x == 0 && y == 0 && w == pw && h == ph;
+}
+static void pass_lookahead(int pass_w, int pass_h, int pass_rs, float pass_sx, float pass_sy, int *out_uses_d, int *out_uses_s, uint32_t *out_store_dc, int *out_may_split) {
     uint64_t ds = R.ds;
     int uses_d = (ds & 3) != 0, uses_s = (ds & 4) != 0;
     *out_uses_d = uses_d; *out_uses_s = uses_s; *out_store_dc = 0; *out_may_split = 1;
@@ -2301,7 +2316,7 @@ static void pass_lookahead(int pass_w, int pass_h, int *out_uses_d, int *out_use
     int phase = 0, steps = 0, limit = 2048, hit_limit = 0;
     int may_split = (cb_uses_ring() && R.ring_pos + (16u << 20) > R.ring_size) ? 1 : 0;
     int more_draws = 0;
-    uint32_t disc = 0;
+    uint32_t disc = 0, unknown = 0, bound_in_p0 = 0;
     TexPool *la_tpool = R.tpool;
     SamplerPool *la_spool = R.spool;
     int la_have_sc = R.have_scissor, la_sc[4];
@@ -2310,6 +2325,8 @@ static void pass_lookahead(int pass_w, int pass_h, int *out_uses_d, int *out_use
     TargetRef cur_col[8], cur_depth;
     memcpy(cur_col, R.col, sizeof cur_col);
     cur_depth = R.depth;
+    int cur_pw = pass_w, cur_ph = pass_h, cur_prs = pass_rs;
+    float cur_psx = pass_sx, cur_psy = pass_sy;
 
     while (steps < limit) {
         const Cmd *cm = la_next_cmd(st, &sp, &bidx, &hit_limit);
@@ -2338,13 +2355,16 @@ static void pass_lookahead(int pass_w, int pass_h, int *out_uses_d, int *out_use
             }
             break;
         case OP_TEXPOOL:
-            if (phase == 0) la_tpool = P(a[0]);
+            la_tpool = P(a[0]);
             break;
         case OP_SMPPOOL:
-            if (phase == 0) la_spool = P(a[0]);
+            la_spool = P(a[0]);
+            break;
+        case OP_BARRIER:
+            if (phase == 0 && (a[0] & 0x10)) may_split = 1;
             break;
         case OP_TEXTURES:
-            if (phase == 0 && !may_split) {
+            if (phase == 0) {
                 int stage = (int)a[0] % 6, first = (int)a[1], count = (int)a[2];
                 if (stage <= 1) {
                     for (int i = 0; i < count && first + i < 32; i++) {
@@ -2352,15 +2372,30 @@ static void pass_lookahead(int pass_w, int pass_h, int *out_uses_d, int *out_use
                         if (!h) continue;
                         Tex *t = NULL; View v; SamplerParams smp;
                         if (nvn_front_handle(la_tpool, la_spool, h, &t, &v, &smp) & 1) {
-                            if (!la_tex_ready(t, stage)) { may_split = 1; break; }
+                            if (t) {
+                                if (R.depth.tex == t) bound_in_p0 |= (3u << 8);
+                                for (int j = 0; j < R.ncol; j++) if (R.col[j].tex == t) bound_in_p0 |= (1u << j);
+                            }
+                            if (!may_split && !la_tex_ready(t, stage)) may_split = 1;
                         }
                     }
                 }
+            } else if (phase == 1 && unknown) {
+                int first = (int)a[1], count = (int)a[2];
+                for (int i = 0; i < count && first + i < 32; i++) {
+                    uint64_t h; memcpy(&h, blob + i * 8, 8);
+                    if (!h) continue;
+                    Tex *t = NULL; View v; SamplerParams smp;
+                    if (nvn_front_handle(la_tpool, la_spool, h, &t, &v, &smp) & 1) {
+                        if (t) {
+                            if (R.depth.tex == t) unknown &= ~(3u << 8);
+                            for (int j = 0; j < R.ncol; j++) if (R.col[j].tex == t) unknown &= ~(1u << j);
+                        }
+                    }
+                }
+                if (!unknown) goto done_la;
             }
             break;
-        case OP_DRAW_ARRAYS:
-        case OP_DRAW_ELEMENTS:
-        case OP_DRAW_INDIRECT:
         case OP_DRAW_TEXTURE:
             if (phase != 0) goto done_la;
             more_draws++;
@@ -2368,31 +2403,65 @@ static void pass_lookahead(int pass_w, int pass_h, int *out_uses_d, int *out_use
             if (ds & 4) uses_s = 1;
             disc = 0;
             break;
+        case OP_DRAW_ARRAYS:
+        case OP_DRAW_ELEMENTS:
+        case OP_DRAW_INDIRECT:
+            if (phase == 0) {
+                more_draws++;
+                if (ds & 3) uses_d = 1;
+                if (ds & 4) uses_s = 1;
+                disc = 0;
+            } else {
+                for (int ci = 0; ci < cur_ncol; ci++) {
+                    if (!cur_col[ci].tex) continue;
+                    for (int j = 0; j < R.ncol; j++)
+                        if (R.col[j].tex == cur_col[ci].tex) unknown &= ~(1u << j);
+                }
+                if (cur_depth.tex && cur_depth.tex == R.depth.tex) {
+                    if (!target_ref_eq(&cur_depth, &R.depth)) unknown &= ~(3u << 8);
+                    else {
+                        if (ds & 3) unknown &= ~(1u << 8);
+                        if (ds & 4) unknown &= ~(1u << 9);
+                    }
+                }
+                if (!unknown) goto done_la;
+            }
+            break;
         case OP_DISCARD:
             if (phase == 0) {
                 if (a[0] == ~0ull) disc |= (3u << 8);
                 else disc |= (1u << ((unsigned)a[0] & 7));
             } else {
                 if (a[0] == ~0ull) {
-                    if (cur_depth.tex && target_ref_eq(&cur_depth, &R.depth)) disc |= (3u << 8);
+                    if (cur_depth.tex && target_ref_eq(&cur_depth, &R.depth)) {
+                        uint32_t m = unknown & (3u << 8);
+                        disc |= m; unknown &= ~m;
+                    }
                 } else {
                     unsigned ci = (unsigned)a[0] & 7;
                     if ((int)ci < cur_ncol && cur_col[ci].tex) {
                         for (int j = 0; j < R.ncol; j++)
-                            if (R.col[j].tex && target_ref_eq(&cur_col[ci], &R.col[j])) disc |= (1u << j);
+                            if ((unknown >> j & 1) && R.col[j].tex && target_ref_eq(&cur_col[ci], &R.col[j])) {
+                                disc |= (1u << j); unknown &= ~(1u << j);
+                            }
                     }
                 }
+                if (!unknown) goto done_la;
             }
             break;
         case OP_CLEARCOLOR: {
             unsigned ci = (unsigned)a[0] & 7, mask = (unsigned)a[2] & 15;
             if (phase == 0) {
                 disc &= ~(1u << ci);
-            } else if (!R.pass_rs && mask == 15 && (!la_have_sc || (la_sc[0] == 0 && la_sc[1] == 0 && la_sc[2] >= pass_w && la_sc[3] >= pass_h))) {
+            } else if (mask == 15 && cur_pw == pass_w && cur_ph == pass_h &&
+                       la_scissor_full(la_have_sc, la_sc, cur_pw, cur_ph, cur_prs, cur_psx, cur_psy)) {
                 if ((int)ci < cur_ncol && cur_col[ci].tex) {
                     for (int j = 0; j < R.ncol; j++)
-                        if (R.col[j].tex && target_ref_eq(&cur_col[ci], &R.col[j])) disc |= (1u << j);
+                        if ((unknown >> j & 1) && R.col[j].tex && target_ref_eq(&cur_col[ci], &R.col[j])) {
+                            disc |= (1u << j); unknown &= ~(1u << j);
+                        }
                 }
+                if (!unknown) goto done_la;
             }
             break;
         }
@@ -2400,10 +2469,12 @@ static void pass_lookahead(int pass_w, int pass_h, int *out_uses_d, int *out_use
             if (phase == 0) {
                 if (a[0] & 1) { uses_d = 1; disc &= ~(1u << 8); }
                 if ((uint32_t)a[2]) { uses_s = 1; disc &= ~(1u << 9); }
-            } else if (!R.pass_rs && cur_depth.tex && target_ref_eq(&cur_depth, &R.depth) &&
-                       (!la_have_sc || (la_sc[0] == 0 && la_sc[1] == 0 && la_sc[2] >= pass_w && la_sc[3] >= pass_h))) {
-                if (a[0] & 1) disc |= (1u << 8);
-                if (((uint32_t)a[2] & 0xff) == 0xff) disc |= (1u << 9);
+            } else if (cur_depth.tex && target_ref_eq(&cur_depth, &R.depth) &&
+                       cur_pw == pass_w && cur_ph == pass_h &&
+                       la_scissor_full(la_have_sc, la_sc, cur_pw, cur_ph, cur_prs, cur_psx, cur_psy)) {
+                if ((a[0] & 1) && (unknown >> 8 & 1)) { disc |= (1u << 8); unknown &= ~(1u << 8); }
+                if ((((uint32_t)a[2] & 0xff) == 0xff) && (unknown >> 9 & 1)) { disc |= (1u << 9); unknown &= ~(1u << 9); }
+                if (!unknown) goto done_la;
             }
             break;
         case OP_TARGETS: {
@@ -2416,12 +2487,57 @@ static void pass_lookahead(int pass_w, int pass_h, int *out_uses_d, int *out_use
                 if (same && !target_ref_eq(&R.depth, dep)) same = 0;
                 if (same) break;
                 phase = 1;
-                if (steps + 64 < limit) limit = steps + 64;
+                if (steps + 512 < limit) limit = steps + 512;
+                unknown = 0;
+                for (int j = 0; j < R.ncol; j++) if (R.col[j].tex && !R.col[j].tex->dead) unknown |= (1u << j);
+                if (R.depth.tex && !R.depth.tex->dead) unknown |= (3u << 8);
+                unknown &= ~(disc | bound_in_p0);
+                if (unknown) {
+                    uint64_t pver = nvn_front_pool_ver();
+                    for (int s = 0; s < 2 && unknown; s++) {
+                        for (int u = 0; u < 32 && unknown; u++) {
+                            uint64_t h = R.nvn_tex[s][u];
+                            if (!h) continue;
+                            TexBindCache *tc = &R.tex_cache[s][u];
+                            Tex *t = NULL;
+                            int r = 0;
+                            if (tc->ver == pver && tc->h == h && tc->tp == R.tpool && tc->sp == R.spool) {
+                                t = tc->t; r = tc->r;
+                            } else {
+                                View v; SamplerParams smp;
+                                r = nvn_front_handle(la_tpool, la_spool, h, &t, &v, &smp);
+                            }
+                            if ((r & 1) && t) {
+                                if (R.depth.tex == t) unknown &= ~(3u << 8);
+                                for (int j = 0; j < R.ncol; j++) if (R.col[j].tex == t) unknown &= ~(1u << j);
+                            }
+                        }
+                    }
+                }
+                if (!unknown) goto done_la;
             }
             memset(cur_col, 0, sizeof cur_col); memset(&cur_depth, 0, sizeof cur_depth);
             cur_ncol = 0;
             for (int i = 0; i < n; i++) if (col[i].tex && !col[i].tex->dead) { cur_col[i] = col[i]; cur_ncol = i + 1; }
             if (dep->tex && !dep->tex->dead) cur_depth = *dep;
+            cur_pw = 0; cur_ph = 0; cur_prs = 0; cur_psx = 1.0f; cur_psy = 1.0f;
+            for (int i = 0; i < cur_ncol && !cur_pw; i++) {
+                Tex *t = cur_col[i].tex;
+                if (!t || t->dead || !t->vk) continue;
+                VTex *vt = (VTex *)t->vk;
+                if (vt->aspect != VK_IMAGE_ASPECT_COLOR_BIT) continue;
+                cur_pw = lvl_(vt->w, target_level(&cur_col[i]));
+                cur_ph = lvl_(vt->h, target_level(&cur_col[i]));
+                if (vt->rs) { cur_prs = 1; cur_psx = vt->sx; cur_psy = vt->sy; }
+            }
+            if (!cur_pw && cur_depth.tex && !cur_depth.tex->dead && cur_depth.tex->vk) {
+                VTex *vt = (VTex *)cur_depth.tex->vk;
+                if (vt->aspect != VK_IMAGE_ASPECT_COLOR_BIT) {
+                    cur_pw = lvl_(vt->w, target_level(&cur_depth));
+                    cur_ph = lvl_(vt->h, target_level(&cur_depth));
+                    if (vt->rs) { cur_prs = 1; cur_psx = vt->sx; cur_psy = vt->sy; }
+                }
+            }
             break;
         }
         case OP_COPY_BUF_TEX:
@@ -2445,8 +2561,8 @@ static void pass_lookahead(int pass_w, int pass_h, int *out_uses_d, int *out_use
     }
     if (steps >= limit) hit_limit = 1;
 done_la:
-    if (hit_limit) {
-        if (phase == 0) { uses_d = 1; uses_s = 1; }
+    if (hit_limit && phase == 0) {
+        uses_d = 1; uses_s = 1;
         may_split = 1;
     }
     if (more_draws > 0 && !may_split) {
@@ -2498,7 +2614,7 @@ static int pass_begin(void) {
     target_pass_extent(&pw_est, &ph_est, &prs_est, &psx_est, &psy_est);
     R.pass_rs = prs_est;
     int la_uses_d = (R.ds & 3) != 0, la_uses_s = (R.ds & 4) != 0, la_may_split = 1;
-    pass_lookahead(pw_est, ph_est, &la_uses_d, &la_uses_s, &store_dc, &la_may_split);
+    pass_lookahead(pw_est, ph_est, prs_est, psx_est, psy_est, &la_uses_d, &la_uses_s, &store_dc, &la_may_split);
     R.pass_rs = 0;
     for (int i = 0; i < R.ncol; i++) {
         Tex *t = R.col[i].tex;
@@ -2512,6 +2628,7 @@ static int pass_begin(void) {
         VTex *vt = vt_get(t);
         if (vt->aspect != VK_IMAGE_ASPECT_COLOR_BIT) { nvn_vk_missing("a depth format bound as colour target"); continue; }
         t->gpu_written = 1;
+        if (cm >> i & 1) g_tbdr_load_clear++;
         if (tbdr_on() && !(cm >> i & 1) && ((pdm >> i & 1) || (vt->levels == 1 && vt->layers == 1 && (vt->discard_mask & 1u)))) {
             load_dc |= (1u << i);
             g_tbdr_load_dc++;
@@ -2557,6 +2674,8 @@ static int pass_begin(void) {
                     /* If stencil enters already discarded and no draw in the pass uses stencil, avoid storing it back to RAM. */
                     if ((load_dc >> 9 & 1) && !la_uses_s && !la_may_split) store_dc |= (1u << 9);
                 }
+                if (cm >> 8 & 1) g_tbdr_load_clear++;
+                if ((cm >> 9 & 1) && (vt->aspect & VK_IMAGE_ASPECT_STENCIL_BIT)) g_tbdr_load_clear++;
                 if (store_dc >> 8 & 1) g_tbdr_store_dc++;
                 if ((store_dc >> 9 & 1) && (vt->aspect & VK_IMAGE_ASPECT_STENCIL_BIT)) g_tbdr_store_dc++;
                 vt_layout(vt, vt->feedback ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
@@ -4872,7 +4991,11 @@ int nvn_vk_sync_done(const SyncObj *o) {          /* any thread: the fence's sub
 static void exec(const Cmd *m, int depth) {
     const uint8_t *blob = BLOB(m);
     const uint64_t *a = m->a;
+#ifdef __ANDROID__
+    if (++g_poll_ops >= 2048) {                   /* lower vkGetFenceStatus overhead on Mali; still polls ~10x/frame */
+#else
     if (++g_poll_ops >= 512) {                    /* finding 138 (SSBU_FASTSYNC=0: as before); only poll when a game thread is waiting on a fence */
+#endif
         g_poll_ops = 0;
         if (g_fastsync_vk < 0) g_fastsync_vk = !(getenv("SSBU_FASTSYNC") && !atoi(getenv("SSBU_FASTSYNC")));
         if (g_fastsync_vk && nvn_front_dw_waiters()) slot_poll();
@@ -6851,11 +6974,12 @@ swap: ;
                (double)(g_tm[0] - last[0]) * k, (double)(g_tm[1] - last[1]) * k, (double)(g_tm[7] - last[7]) * k, (double)(g_tm[4] - last[4]) * k, (double)(R.dispatches - last_disp) / 300.0, (double)(R.sets - last_sets) / 300.0, (double)(R.sets_reused - last_reused) / 300.0, (double)(R.flushes - last_flush) / 300.0, (long long)g_pipe_miss,
                (long long)(g_hold_n[0] + g_hold_n[1] + g_hold_n[2] + g_hold_n[3]), (double)(g_hold_tk[0] + g_hold_tk[1] + g_hold_tk[2] + g_hold_tk[3]) * k * 300.0, (double)g_hold_max * k * 300.0);
         {
-            static LONG64 ldo, lld, lsd, lss, lms;
-            printf("nvn_vk_tbdr: frames %lld..%lld per frame: discard_ops=%.2f load_dont_care=%.2f store_dont_care=%.2f splits_saved=%.2f may_split_blocks=%.2f (rp_cache=%d)\n",
-                   (long long)frame - 300, (long long)frame, (double)(g_tbdr_discard_ops - ldo) / 300.0, (double)(g_tbdr_load_dc - lld) / 300.0,
-                   (double)(g_tbdr_store_dc - lsd) / 300.0, (double)(g_tbdr_splits_saved - lss) / 300.0, (double)(g_tbdr_maysplit - lms) / 300.0, g_vk11_nrp);
-            ldo = g_tbdr_discard_ops; lld = g_tbdr_load_dc; lsd = g_tbdr_store_dc; lss = g_tbdr_splits_saved; lms = g_tbdr_maysplit;
+            static LONG64 ldo, lld, llc, lsd, lss, lms;
+            printf("nvn_vk_tbdr: frames %lld..%lld per frame: discard_ops=%.2f load_clear=%.2f load_dont_care=%.2f store_dont_care=%.2f splits_saved=%.2f may_split_blocks=%.2f (rp_cache=%d)\n",
+                   (long long)frame - 300, (long long)frame, (double)(g_tbdr_discard_ops - ldo) / 300.0, (double)(g_tbdr_load_clear - llc) / 300.0,
+                   (double)(g_tbdr_load_dc - lld) / 300.0, (double)(g_tbdr_store_dc - lsd) / 300.0,
+                   (double)(g_tbdr_splits_saved - lss) / 300.0, (double)(g_tbdr_maysplit - lms) / 300.0, g_vk11_nrp);
+            ldo = g_tbdr_discard_ops; llc = g_tbdr_load_clear; lld = g_tbdr_load_dc; lsd = g_tbdr_store_dc; lss = g_tbdr_splits_saved; lms = g_tbdr_maysplit;
         }
         {
             static LONG64 ltan, ltab, ltatk, lln, lltk, lgcd, lrww;

@@ -125,9 +125,22 @@ static int fs_medp_mode(void) {
     }
     return m;
 }
+static int vs_opt_mode(void) {
+    static int m = -1;
+    if (m < 0) {
+        const char *e = getenv("SSBU_VK_VS_OPT");
+#ifdef __ANDROID__
+        m = e ? atoi(e) : 1;
+#else
+        m = e ? atoi(e) : 0;
+#endif
+    }
+    return m;
+}
 static uint32_t piperec_magic(void) {
-    int fm = fs_medp_mode();
+    int fm = fs_medp_mode(), vm = vs_opt_mode();
     uint32_t off = (fm == 2) ? 0u : ((uint32_t)(fm & 0xff) + 1u) * 0x100u;
+    if (vm) off += ((uint32_t)(vm & 0xff) + 1u) * 0x10000u;
     return 0x31455049u + MX_VK_VERSION + off;
 }
 static uint64_t ssrc_hb(const SSrc *o) {
@@ -135,6 +148,10 @@ static uint64_t ssrc_hb(const SSrc *o) {
     uint64_t h = fnv(0xcbf29ce484222325ULL ^ (uint64_t)o->stage, o->code, (size_t)o->code_len);
     if (o->stage == 5) { h = fnv(h, o->local, sizeof o->local); h = fnv(h, &o->smem, 4); h = fnv(h, &o->lmem, 4); }
     if (o->cdata) h = fnv(h ^ o->cdata_size, o->cdata, o->cdata_size);
+    if (o->stage == 0) {
+        int vm = vs_opt_mode();
+        if (vm) { char tag[16]; snprintf(tag, sizeof tag, "vo%d", vm); h = fnv(h, tag, strlen(tag)); }
+    }
     if (o->stage == 1 && RS_ON) h = fnv(h, "rs1", 3);      /* track O: the fragment stages of a run with an internal resolution scale are another translation (MxIn.screen_scale); at 1.0 the hash is the one it always was */
     if (o->stage == 1) {
         int fm = fs_medp_mode();
@@ -1872,7 +1889,7 @@ static void prewarm_start(void) {
     g_pw_t0 = tk();
     for (int i = 0; i < g_pw_nthread; i++) g_pw_thread[i] = CreateThread(NULL, 0, pw_main, NULL, 0, NULL);
     g_m4_on = !(getenv("SSBU_VK_HANDOVER") && !atoi(getenv("SSBU_VK_HANDOVER")));
-    printf("nvn_vk: %d pipelines listed in ../cache/vk/pipes.bin (fs_medp=%d); %d worker threads; programs are handed to them when the game sets their shaders: %s; key prediction: %s\n", g_pw_n, fs_medp_mode(), g_pw_nthread,
+    printf("nvn_vk: %d pipelines listed in ../cache/vk/pipes.bin (fs_medp=%d, vs_opt=%d); %d worker threads; programs are handed to them when the game sets their shaders: %s; key prediction: %s\n", g_pw_n, fs_medp_mode(), vs_opt_mode(), g_pw_nthread,
            g_m4_on ? "yes" : "no (SSBU_VK_HANDOVER=0)", g_predict ? "blind (SSBU_VK_PREDICT=1)" : g_scan_on ? "look-ahead of every batch" : D.has_eds3 ? "none (SSBU_VK_LOOKAHEAD=0)" : "none (blend state is part of the key on this GPU)");
     prep_start();
 }

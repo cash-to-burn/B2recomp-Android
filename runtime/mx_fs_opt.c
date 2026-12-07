@@ -14,7 +14,10 @@ enum {
     FSO_CMP,
     FSO_TEX,
     FSO_DISCARD,
-    FSO_EXIT
+    FSO_EXIT,
+    FSO_VOUT,
+    FSO_LDC_DYN,
+    FSO_UINT_STMT
 };
 
 typedef struct {
@@ -50,6 +53,10 @@ typedef struct {
     char *fp_expr;
     char *fp_post;
     char *assign_rhs;
+    char *u_pre;
+    char *ldc_hdr;
+    char *ldc_rhs1;
+    char *ldc_rhs2;
     int exit_ret;
     int exit_alpha;
 } FsoStmt;
@@ -236,8 +243,65 @@ static void fso_free_stmts(FsoStmt *stmts, int n) {
         free(stmts[i].raw); free(stmts[i].inner); free(stmts[i].tex_call);
         free(stmts[i].cmp_expr); free(stmts[i].pred_assign); free(stmts[i].fset_cond);
         free(stmts[i].fp_expr); free(stmts[i].fp_post); free(stmts[i].assign_rhs);
+        free(stmts[i].u_pre); free(stmts[i].ldc_hdr); free(stmts[i].ldc_rhs1); free(stmts[i].ldc_rhs2);
     }
     free(stmts);
+}
+
+static int fso_is_zero_tok(const char *s, size_t n) {
+    while (n && (*s == ' ' || *s == '\t')) { s++; n--; }
+    while (n && (s[n - 1] == ' ' || s[n - 1] == '\t')) n--;
+    if (n == 7 && memcmp(s, "(F(0u))", 7) == 0) return 1;
+    if (n == 8 && memcmp(s, "-(F(0u))", 8) == 0) return 1;
+    if (n == 5 && memcmp(s, "F(0u)", 5) == 0) return 1;
+    if (n == 6 && memcmp(s, "-F(0u)", 6) == 0) return 1;
+    if (n == 5 && memcmp(s, "(0.0)", 5) == 0) return 1;
+    return 0;
+}
+
+static char *fso_fold_fp_expr(const char *expr, size_t len) {
+    /* Fold Maxwell FFMA with RZ (0u): fma((F(0u)), B, C) -> C, fma(A, (F(0u)), C) -> C, fma(A, B, ±(F(0u))) -> A * B */
+    if (len > 6 && memcmp(expr, "fma(", 4) == 0 && expr[len - 1] == ')') {
+        int depth = 0;
+        const char *c1 = NULL, *c2 = NULL;
+        int ok = 1;
+        for (size_t i = 4; i + 1 < len; i++) {
+            char ch = expr[i];
+            if (ch == '(') depth++;
+            else if (ch == ')') { depth--; if (depth < 0) { ok = 0; break; } }
+            else if (ch == ',' && depth == 0) {
+                if (!c1) c1 = expr + i;
+                else if (!c2) c2 = expr + i;
+                else { ok = 0; break; }
+            }
+        }
+        if (ok && depth == 0 && c1 && c2) {
+            const char *a1 = expr + 4;
+            size_t l1 = (size_t)(c1 - a1);
+            const char *a2 = c1 + 1;
+            while (a2 < c2 && *a2 == ' ') a2++;
+            size_t l2 = (size_t)(c2 - a2);
+            const char *a3 = c2 + 1;
+            while (a3 < expr + len - 1 && *a3 == ' ') a3++;
+            size_t l3 = (size_t)((expr + len - 1) - a3);
+            if (fso_is_zero_tok(a1, l1) || fso_is_zero_tok(a2, l2)) {
+                return fso_strdup(a3, l3);
+            }
+            if (fso_is_zero_tok(a3, l3)) {
+                size_t nl = l1 + l2 + 3;
+                char *r = malloc(nl + 1);
+                memcpy(r, a1, l1);
+                memcpy(r + l1, " * ", 3);
+                memcpy(r + l1 + 3, a2, l2);
+                r[nl] = 0;
+                return r;
+            }
+        }
+    }
+    /* Strip redundant + (F(0u)) or + -(F(0u)) at top level */
+    if (len > 11 && memcmp(expr + len - 11, " + -(F(0u))", 11) == 0) return fso_strdup(expr, len - 11);
+    if (len > 10 && memcmp(expr + len - 10, " + (F(0u))", 10) == 0) return fso_strdup(expr, len - 10);
+    return fso_strdup(expr, len);
 }
 
 static int fso_emit_assign_val(FsoBuf *out, const char *rhs, const FsoDef *defs, const int *srcs, int nsrc) {
@@ -296,7 +360,7 @@ static int fs_opt_pass(Mx *e, char **decl_out, char **exit_out, int *out_medp) {
     *decl_out = NULL;
     *exit_out = NULL;
     *out_medp = 0;
-    static int mode = -1;
+    static int mode = -1, vs_mode = -1;
     if (mode < 0) {
         const char *ev = getenv("SSBU_VK_FS_MEDP");
 #ifdef __ANDROID__
@@ -305,16 +369,29 @@ static int fs_opt_pass(Mx *e, char **decl_out, char **exit_out, int *out_medp) {
         mode = ev ? atoi(ev) : 2; /* 2 = highp SSA + DCE, 3 = safe mediump, 1 = aggressive mediump, 0 = off */
 #endif
     }
-    if (!mode) return 0;
-    if (e->in->target != 1 || e->in->stage != MX_FRAGMENT) return 0;
+    if (vs_mode < 0) {
+        const char *ev = getenv("SSBU_VK_VS_OPT");
+#ifdef __ANDROID__
+        vs_mode = ev ? atoi(ev) : 1; /* 1 = highp SSA + DCE + algebraic fold for straight-line VS (Android default), 0 = off */
+#else
+        vs_mode = ev ? atoi(ev) : 0;
+#endif
+    }
+    if (e->in->target != 1) return 0;
+    const int is_vs = (e->in->stage == MX_VERTEX);
+    const int is_fs = (e->in->stage == MX_FRAGMENT);
+    if (!is_fs && !is_vs) return 0;
+    if (is_fs && !mode) return 0;
+    if (is_vs && !vs_mode) return 0;
     if (e->any_jump || e->uses_cc || e->uses_gmem || e->uses_smem || e->uses_lmem || e->uses_sub_basic || e->uses_tf) return 0;
     if (e->insns < 5) return 0;
-    const int allow_medp = (mode == 3) ? (e->insns >= 12) : ((mode == 1) && (e->insns >= 28 || (e->insns >= 10 && e->uses_alpha)));
-    if (!e->s || !e->exitcode[0]) return 0;
+    const int allow_medp = is_fs && ((mode == 3) ? (e->insns >= 12) : ((mode == 1) && (e->insns >= 28 || (e->insns >= 10 && e->uses_alpha))));
+    if (!e->s || (is_fs && !e->exitcode[0])) return 0;
     if (strstr(e->s, "H(") || strstr(e->s, "HM(") || strstr(e->s, "Half") || strstr(e->s, "mx_bfe") ||
         strstr(e->s, "mx_bfi") || strstr(e->s, "mx_addc") || strstr(e->s, "mx_shf") || strstr(e->s, "mx_f2i") ||
         strstr(e->s, "gl_FragDepth") || strstr(e->s, "texelFetch") || strstr(e->s, "rz =") ||
-        strstr(e->exitcode, "gl_SampleMask") || strstr(e->exitcode, "gl_FragDepth")) return 0;
+        (is_vs && strstr(e->s, "U(out_attr")) ||
+        (is_fs && (strstr(e->exitcode, "gl_SampleMask") || strstr(e->exitcode, "gl_FragDepth")))) return 0;
 
     FsoDef *defs = calloc(FSO_MAX_DEFS, sizeof(FsoDef));
     FsoStmt *stmts = calloc(FSO_MAX_STMTS, sizeof(FsoStmt));
@@ -514,7 +591,7 @@ static int fs_opt_pass(Mx *e, char **decl_out, char **exit_out, int *out_medp) {
             int rd, rl;
             if (!fso_parse_reg_tok(last_sp, &rd, &rl) || last_sp + rl != u_f) goto bail;
             st->kind = FSO_FP;
-            st->fp_expr = fso_strdup(in + 10, (size_t)(sc - (in + 10)));
+            st->fp_expr = fso_fold_fp_expr(in + 10, (size_t)(sc - (in + 10)));
             const char *post_s = sc + 1;
             while (*post_s == ' ') post_s++;
             st->fp_post = post_s < last_sp ? fso_strdup(post_s, (size_t)(last_sp - post_s)) : fso_strdup("", 0);
@@ -546,16 +623,140 @@ static int fs_opt_pass(Mx *e, char **decl_out, char **exit_out, int *out_medp) {
             }
             for (int k = 0; k < st->nsrc; k++) fso_def_add_src(&defs[dd], st->src[k], st->src_int[k]);
             st->fp_clamped = (strstr(st->fp_post, "clamp(f, 0.0, 1.0)") != NULL) ? 1 : 0;
-            if (mode == 3) {
+            if (is_fs && mode == 3) {
                 if (fso_expr_sensitive_op(st->fp_expr)) {
                     for (int k = 0; k < st->nsrc; k++) defs[st->src[k]].is_highp = 1;
                     st->expr_unbounded = 1;
                 } else if (fso_expr_unbounded(st->fp_expr)) {
                     st->expr_unbounded = 1;
                 }
-            } else if (strstr(st->fp_expr, "gl_FragCoord") || strstr(st->fp_expr, "dFdx") || strstr(st->fp_expr, "dFdy")) {
+            } else if (is_fs && (strstr(st->fp_expr, "gl_FragCoord") || strstr(st->fp_expr, "dFdx") || strstr(st->fp_expr, "dFdy"))) {
                 defs[dd].is_highp = 1;
             }
+            st->dst[0] = dd; st->ndst = 1;
+            nstmts++; p = next_p; continue;
+        }
+        /* 6b. Vertex shader outputs & vertex return */
+        if (is_vs && (strncmp(in, "gl_Position[", 12) == 0 || strncmp(in, "out_attr", 8) == 0 ||
+                      strncmp(in, "mx_psize = ", 11) == 0 || strncmp(in, "gl_PointSize = ", 15) == 0 ||
+                      strncmp(in, "gl_ClipDistance[", 16) == 0 || strncmp(in, "mx_clip[", 8) == 0 ||
+                      strncmp(in, "gl_Layer = ", 11) == 0 || strncmp(in, "gl_ViewportIndex = ", 19) == 0 ||
+                      strncmp(in, "/* legacy output", 16) == 0 ||
+                      strcmp(in, "if (true) {  return; }") == 0 || strcmp(in, "if (true) { return; }") == 0)) {
+            st->kind = FSO_VOUT;
+            fso_collect_reg_reads_ex(in, reg_reads, reg_int, &nreads);
+            for (int k = 0; k < nreads; k++) {
+                int sd = GET_OR_INIT(reg_reads[k]);
+                if (reg_int[k]) defs[sd].is_uint = 1;
+                fso_stmt_add_src(st, sd, (uint8_t)reg_reads[k], reg_int[k]);
+            }
+            nstmts++; p = next_p; continue;
+        }
+        /* 6c. Dynamic UBO load (LDC): uint ad = ..., wi = ad >> 2, w = cN[wi >> 2][wi & 3u]; rD = ...; [rD2 = ...] */
+        if (strncmp(in, "uint ad = ", 10) == 0 && strstr(in, ", wi = ad >> 2, w = c") != NULL) {
+            const char *sc = strchr(in + 10, ';');
+            if (!sc) goto bail;
+            const char *q = sc + 1;
+            while (*q == ' ') q++;
+            int rd1, rl1;
+            if (!fso_parse_reg_tok(q, &rd1, &rl1) || strncmp(q + rl1, " = ", 3) != 0) goto bail;
+            const char *sc2 = strchr(q + rl1 + 3, ';');
+            if (!sc2) goto bail;
+            char *hdr = fso_strdup(in, (size_t)(sc - in));
+            char *rhs1 = fso_strdup(q + rl1 + 3, (size_t)(sc2 - (q + rl1 + 3)));
+            int is_w1 = (strcmp(rhs1, "w") == 0);
+            int rd2 = -1;
+            char *rhs2 = NULL;
+            const char *q2 = sc2 + 1;
+            while (*q2 == ' ') q2++;
+            if (*q2) {
+                if (strncmp(q2, "{ uint w2 = wi + 1u; ", 21) != 0) { free(hdr); free(rhs1); goto bail; }
+                const char *r2p = q2 + 21;
+                int rl2;
+                if (!fso_parse_reg_tok(r2p, &rd2, &rl2) || strncmp(r2p + rl2, " = ", 3) != 0) { free(hdr); free(rhs1); goto bail; }
+                const char *sc3 = strchr(r2p + rl2 + 3, ';');
+                if (!sc3) { free(hdr); free(rhs1); goto bail; }
+                const char *endb = sc3 + 1;
+                while (*endb == ' ') endb++;
+                if (strcmp(endb, "}") != 0) { free(hdr); free(rhs1); goto bail; }
+                rhs2 = fso_strdup(r2p + rl2 + 3, (size_t)(sc3 - (r2p + rl2 + 3)));
+            }
+            st->kind = FSO_LDC_DYN;
+            st->ldc_hdr = hdr;
+            st->ldc_rhs1 = is_w1 ? NULL : rhs1;
+            if (is_w1) free(rhs1);
+            st->ldc_rhs2 = rhs2;
+            fso_collect_reg_reads_ex(hdr, reg_reads, reg_int, &nreads);
+            for (int k = 0; k < nreads; k++) {
+                int sd = GET_OR_INIT(reg_reads[k]);
+                defs[sd].is_uint = 1;
+                fso_stmt_add_src(st, sd, (uint8_t)reg_reads[k], 1);
+            }
+            int d1;
+            if (st->is_pred) {
+                int old = GET_OR_INIT(rd1);
+                d1 = NEW_DEF(rd1, 0, nstmts);
+                defs[d1].is_pred_copy = 1; defs[d1].copy_from = old; fso_def_add_src(&defs[d1], old, 0);
+                defs[d1].multi_write = 1;
+            } else {
+                d1 = NEW_DEF(rd1, 0, nstmts);
+            }
+            if (!is_w1) defs[d1].is_uint = 1;
+            if (is_fs && mode == 3) defs[d1].is_unbounded = 1;
+            st->dst[st->ndst++] = d1;
+            if (rd2 >= 0) {
+                int d2;
+                if (st->is_pred) {
+                    int old = GET_OR_INIT(rd2);
+                    d2 = NEW_DEF(rd2, 0, nstmts);
+                    defs[d2].is_pred_copy = 1; defs[d2].copy_from = old; fso_def_add_src(&defs[d2], old, 0);
+                    defs[d2].multi_write = 1;
+                } else {
+                    d2 = NEW_DEF(rd2, 0, nstmts);
+                }
+                if (is_fs && mode == 3) defs[d2].is_unbounded = 1;
+                st->dst[st->ndst++] = d2;
+            }
+            nstmts++; p = next_p; continue;
+        }
+        /* 6d. Integer helper statements (XMAD: uint prod = ...; rD = res; / SHL/SHR: uint sh = ...; rD = ...;) */
+        if (strncmp(in, "uint prod = ", 12) == 0 || strncmp(in, "uint sh = ", 10) == 0) {
+            size_t ilen = strlen(in);
+            if (ilen < 6 || in[ilen - 1] != ';') goto bail;
+            const char *last_sc = NULL;
+            for (const char *t = in; t + 1 < in + ilen; t++) if (*t == ';') last_sc = t;
+            if (!last_sc) goto bail;
+            const char *as = last_sc + 1;
+            while (*as == ' ') as++;
+            int rd, rl;
+            if (!fso_parse_reg_tok(as, &rd, &rl) || strncmp(as + rl, " = ", 3) != 0) goto bail;
+            st->kind = FSO_UINT_STMT;
+            st->u_pre = fso_strdup(in, (size_t)(as - in));
+            st->assign_rhs = fso_strdup(as + rl + 3, (size_t)((in + ilen - 1) - (as + rl + 3)));
+            fso_collect_reg_reads_ex(st->u_pre, reg_reads, reg_int, &nreads);
+            for (int k = 0; k < nreads; k++) {
+                int sd = GET_OR_INIT(reg_reads[k]);
+                defs[sd].is_uint = 1;
+                fso_stmt_add_src(st, sd, (uint8_t)reg_reads[k], 1);
+            }
+            int rr2[FSO_MAX_SRCS], rn2 = 0;
+            uint8_t ri2[FSO_MAX_SRCS];
+            fso_collect_reg_reads_ex(st->assign_rhs, rr2, ri2, &rn2);
+            for (int k = 0; k < rn2; k++) {
+                int sd = GET_OR_INIT(rr2[k]);
+                defs[sd].is_uint = 1;
+                fso_stmt_add_src(st, sd, (uint8_t)rr2[k], 1);
+            }
+            int dd;
+            if (st->is_pred) {
+                int old = GET_OR_INIT(rd);
+                dd = NEW_DEF(rd, 0, nstmts);
+                defs[dd].is_pred_copy = 1; defs[dd].copy_from = old; fso_def_add_src(&defs[dd], old, 0);
+                defs[dd].multi_write = 1;
+            } else {
+                dd = NEW_DEF(rd, 0, nstmts);
+            }
+            defs[dd].is_uint = 1;
             st->dst[0] = dd; st->ndst = 1;
             nstmts++; p = next_p; continue;
         }
@@ -573,7 +774,11 @@ static int fs_opt_pass(Mx *e, char **decl_out, char **exit_out, int *out_medp) {
                 fso_collect_reg_reads_ex(st->assign_rhs, reg_reads, reg_int, &nreads);
                 int has_int_expr = (strstr(st->assign_rhs, "0xffffffffu") != NULL ||
                                     strstr(st->assign_rhs, " + ") != NULL ||
-                                    strstr(st->assign_rhs, "0u - ") != NULL);
+                                    strstr(st->assign_rhs, "0u - ") != NULL ||
+                                    strncmp(st->assign_rhs, "uint(", 5) == 0 ||
+                                    strncmp(st->assign_rhs, "int(", 4) == 0 ||
+                                    strstr(st->assign_rhs, "gl_VertexIndex") != NULL ||
+                                    strstr(st->assign_rhs, "gl_InstanceIndex") != NULL);
                 for (int k = 0; k < nreads; k++) {
                     int sd = GET_OR_INIT(reg_reads[k]);
                     if (has_int_expr) defs[sd].is_uint = 1;
@@ -590,10 +795,10 @@ static int fs_opt_pass(Mx *e, char **decl_out, char **exit_out, int *out_medp) {
                 }
                 if (has_int_expr) defs[dd].is_uint = 1;
                 for (int k = 0; k < st->nsrc; k++) fso_def_add_src(&defs[dd], st->src[k], st->src_int[k]);
-                if (mode == 3) {
+                if (is_fs && mode == 3) {
                     if (fso_expr_unbounded(st->assign_rhs) || (st->assign_rhs[0] == 'c' && strchr(st->assign_rhs, '[')))
                         st->expr_unbounded = 1;
-                } else if (strstr(st->assign_rhs, "gl_FragCoord")) {
+                } else if (is_fs && strstr(st->assign_rhs, "gl_FragCoord")) {
                     defs[dd].is_highp = 1;
                 }
                 st->dst[0] = dd; st->ndst = 1;
@@ -630,7 +835,7 @@ static int fs_opt_pass(Mx *e, char **decl_out, char **exit_out, int *out_medp) {
     int changed = 1;
     while (changed) {
         changed = 0;
-        if (mode == 3) {
+        if (is_fs && mode == 3) {
             for (int k = 0; k < nstmts; k++) {
                 FsoStmt *st = &stmts[k];
                 if (st->kind == FSO_FP) {
@@ -713,7 +918,7 @@ static int fs_opt_pass(Mx *e, char **decl_out, char **exit_out, int *out_medp) {
     for (int k = 0; k < nexit_srcs; k++) live_def[exit_srcs[k]] = 1;
     for (int k = nstmts - 1; k >= 0; k--) {
         FsoStmt *st = &stmts[k];
-        int keep = (st->kind == FSO_TEX || st->kind == FSO_CMP || st->kind == FSO_DISCARD || st->kind == FSO_EXIT);
+        int keep = (st->kind == FSO_TEX || st->kind == FSO_CMP || st->kind == FSO_DISCARD || st->kind == FSO_EXIT || st->kind == FSO_VOUT);
         for (int j = 0; j < st->ndst && !keep; j++) if (live_def[st->dst[j]]) keep = 1;
         if (keep) {
             live_stmt[k] = 1;
@@ -764,12 +969,40 @@ static int fs_opt_pass(Mx *e, char **decl_out, char **exit_out, int *out_medp) {
 
         if (st->kind == FSO_DISCARD) {
             fso_emit(&body, "discard; ");
-        } else if (st->kind == FSO_EXIT) {
+        } else if (st->kind == FSO_EXIT || st->kind == FSO_VOUT) {
             FsoBuf tmp = {0}, pre = {0};
             int mt = 0;
             fso_rewrite_expr(&tmp, &pre, &mt, st->inner, defs, st->src, st->nsrc, 0, 1);
             fso_emit(&body, "%s%s ", pre.s ? pre.s : "", tmp.s ? tmp.s : "");
             free(tmp.s); free(pre.s);
+        } else if (st->kind == FSO_LDC_DYN) {
+            FsoBuf hbuf = {0}, pre = {0};
+            int mt = 0;
+            fso_rewrite_expr(&hbuf, &pre, &mt, st->ldc_hdr, defs, st->src, st->nsrc, 0, 0);
+            fso_emit(&body, "%s%s;", pre.s ? pre.s : "", hbuf.s ? hbuf.s : "");
+            if (st->ndst >= 1 && live_def[st->dst[0]]) {
+                int d1 = st->dst[0];
+                fso_var_name(nb, defs, d1);
+                if (st->ldc_rhs1) fso_emit(&body, " %s = %s;", nb, st->ldc_rhs1);
+                else if (defs[d1].is_uint) fso_emit(&body, " %s = w;", nb);
+                else fso_emit(&body, " %s = F(w);", nb);
+            }
+            if (st->ndst >= 2 && live_def[st->dst[1]] && st->ldc_rhs2) {
+                int d2 = st->dst[1];
+                fso_var_name(nb, defs, d2);
+                if (defs[d2].is_uint) fso_emit(&body, " { uint w2 = wi + 1u; %s = %s; }", nb, st->ldc_rhs2);
+                else fso_emit(&body, " { uint w2 = wi + 1u; %s = F(%s); }", nb, st->ldc_rhs2);
+            }
+            fso_emit(&body, " ");
+            free(hbuf.s); free(pre.s);
+        } else if (st->kind == FSO_UINT_STMT) {
+            int dd = st->dst[0];
+            FsoBuf pbuf = {0}, rbuf = {0}, pre = {0};
+            int mt = 0;
+            fso_rewrite_expr(&pbuf, &pre, &mt, st->u_pre, defs, st->src, st->nsrc, 0, 0);
+            fso_rewrite_expr(&rbuf, &pre, &mt, st->assign_rhs, defs, st->src, st->nsrc, 0, 0);
+            fso_emit(&body, "%s%s%s = %s; ", pre.s ? pre.s : "", pbuf.s ? pbuf.s : "", fso_var_name(nb, defs, dd), rbuf.s ? rbuf.s : "");
+            free(pbuf.s); free(rbuf.s); free(pre.s);
         } else if (st->kind == FSO_CMP) {
             FsoBuf tmp = {0}, pre = {0};
             int mt = 0;
