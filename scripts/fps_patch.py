@@ -127,7 +127,7 @@ static void cine_sync_update(uint64_t clock_addr, uint32_t orig_dyn, float orig_
     static int active = 0, logged_init = 0;
     static double debt = 0.0;
     static float max_step = -1.0f;
-    static long log_n = 0, log_catch = 0, log_reset = 0, log_hold = 0, log_clear = 0;
+    static long log_calls = 0, log_applied = 0, log_catch = 0, log_reset = 0, log_hold = 0, log_clear = 0;
     static double log_step_sum = 0.0, log_real_sum = 0.0, log_step_max = 0.0, log_debt_max = 0.0;
     if (!recomps_fps_cine_sync_on()) return;
     int held = __atomic_exchange_n(&g_cine_held, 0, __ATOMIC_ACQ_REL);
@@ -143,55 +143,56 @@ static void cine_sync_update(uint64_t clock_addr, uint32_t orig_dyn, float orig_
         if (max_step < 2.0f) max_step = 2.0f;
         if (max_step > 6.0f) max_step = 6.0f;
     }
+    float elapsed = uncap_f(clock_addr + 224ULL);
+    float tps = uncap_f(clock_addr + 220ULL);
+    double real_ticks = (tps > 0.0f && tps <= 1000.0f && elapsed > 0.0f) ? (double)elapsed * (double)tps : 0.0;
     if (!logged_init) {
         logged_init = 1;
-        printf("cine_sync: active (max_step=%.2f, min_step=%.2f; RECOMPS_CINE_SYNC=0 to disable)\n",
-               (double)max_step, (double)(uncap_on() ? uncap_min() : 1.0f));
+        printf("cine_sync: active (max_step=%.2f, min_step=%.2f, elapsed=%.3f, tps=%.4f, real=%.3f; RECOMPS_CINE_SYNC=0 to disable)\n",
+               (double)max_step, (double)(uncap_on() ? uncap_min() : 1.0f), (double)elapsed, (double)tps, real_ticks);
         fflush(stdout);
     }
+    log_calls++;
     if (!active || held) {
         active = 1;
         debt = 0.0;
         if (held) log_hold++;
-        return;
-    }
-    if (cleared) {
-        debt = 0.0;
-        log_clear++;
-    }
-    float elapsed = uncap_f(clock_addr + 224ULL);
-    float tps = uncap_f(clock_addr + 220ULL);
-    if (!(tps >= 1.0f && tps <= 240.0f)) tps = 60.0f;
-    if (!(elapsed > 0.0f && elapsed <= 1.0f)) {
-        debt = 0.0;
-        log_reset++;
-        return;
-    }
-    double real_ticks = (double)elapsed * (double)tps;
-    double target = real_ticks + debt;
-    double min_step = uncap_on() ? (double)uncap_min() : 1.0;
-    double step = target;
-    if (step < min_step) step = min_step;
-    if (step > (double)max_step) step = (double)max_step;
-    debt = target - step;
-    if (debt > 90.0) debt = 90.0;
-    if (debt < -4.0) debt = -4.0;
-    float fstep = (float)step;
-    uint32_t bits;
-    memcpy(&bits, &fstep, 4);
-    wr32(clock_addr + 200ULL, bits);
+    } else {
+        if (cleared) {
+            debt = 0.0;
+            log_clear++;
+        }
+        if (!(real_ticks > 0.0 && real_ticks <= 60.0)) {
+            debt = 0.0;
+            log_reset++;
+        } else {
+            double target = real_ticks + debt;
+            double min_step = uncap_on() ? (double)uncap_min() : 1.0;
+            double step = target;
+            if (step < min_step) step = min_step;
+            if (step > (double)max_step) step = (double)max_step;
+            debt = target - step;
+            if (debt > 90.0) debt = 90.0;
+            if (debt < -4.0) debt = -4.0;
+            float fstep = (float)step;
+            uint32_t bits;
+            memcpy(&bits, &fstep, 4);
+            wr32(clock_addr + 200ULL, bits);
 
-    log_n++;
-    log_step_sum += step;
-    log_real_sum += real_ticks;
-    if (step > log_step_max) log_step_max = step;
-    if (debt > log_debt_max) log_debt_max = debt;
-    if (step > 2.25) log_catch++;
-    if (log_n % 300 == 0) {
-        printf("cine_sync: 300 updates: step avg %.3f max %.3f (real avg %.3f) | catch %ld | max_debt %.1f | holds %ld clears %ld resets %ld\n",
-               log_step_sum / 300.0, log_step_max, log_real_sum / 300.0, log_catch, log_debt_max, log_hold, log_clear, log_reset);
+            log_applied++;
+            log_step_sum += step;
+            log_real_sum += real_ticks;
+            if (step > log_step_max) log_step_max = step;
+            if (debt > log_debt_max) log_debt_max = debt;
+            if (step > 2.25) log_catch++;
+        }
+    }
+    if (log_calls % 300 == 0) {
+        double denom = log_applied > 0 ? (double)log_applied : 1.0;
+        printf("cine_sync: 300 updates (%ld applied): step avg %.3f max %.3f (real avg %.3f) | catch %ld | max_debt %.1f | holds %ld clears %ld resets %ld\n",
+               log_applied, log_step_sum / denom, log_step_max, log_real_sum / denom, log_catch, log_debt_max, log_hold, log_clear, log_reset);
         fflush(stdout);
-        log_step_sum = 0.0; log_real_sum = 0.0; log_step_max = 0.0; log_debt_max = 0.0;
+        log_applied = 0; log_step_sum = 0.0; log_real_sum = 0.0; log_step_max = 0.0; log_debt_max = 0.0;
         log_catch = 0; log_reset = 0; log_hold = 0; log_clear = 0;
     }
 }
