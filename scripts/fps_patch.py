@@ -101,6 +101,100 @@ static void uncap_tick(float step) {
             if (n % 600 == 0) { printf("uncap: 600 clock updates: step mean %.3f min %.3f max %.3f, %ld ticks, %ld frames due\n", sum / 600, mn, mx, ticks, due);
                 fps_sites_log(n); fflush(stdout); sum = 0; mn = 99; mx = 0; ticks = 0; due = 0; } } }
 }
+
+/* [Build 3 / fps_patch.py] Cutscene A/V real-time clock catch-up for 30 fps cinematics.
+ * In 30 fps cutscenes the game passes dynamic_flag=0, fixed_step=2.0f to f_7100dd1d60, ignoring elapsed_sec so even a
+ * brief hitch permanently drifts visuals/subtitles behind the audio cue until the next scene cut. Keep a bounded debt
+ * accumulator in [min_step, max_step] (default [1.0, 4.0] 60 Hz ticks) during active 30 fps cinematics so hitches and
+ * sustained 15-30 fps dips track real wall-clock time without breaking 60 fps gameplay, pause, or scene transitions.
+ * Default ON on Android; RECOMPS_CINE_SYNC=0 disables; RECOMPS_CINE_SYNC_MAX=<f> overrides ceiling (default 4.0). */
+int recomps_fps_cine_sync_on(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("RECOMPS_CINE_SYNC");
+#ifdef __ANDROID__
+        v = !e || atoi(e);
+#else
+        v = e && atoi(e);
+#endif
+    }
+    return v;
+}
+static int g_cine_held, g_cine_clear_req;
+void recomps_fps_cine_sync_hold(void) { __atomic_store_n(&g_cine_held, 1, __ATOMIC_RELEASE); }
+void recomps_fps_cine_sync_clear(void) { __atomic_store_n(&g_cine_clear_req, 1, __ATOMIC_RELEASE); }
+static void cine_sync_update(uint64_t clock_addr, uint32_t orig_dyn, float orig_step, int has_elapsed) {
+    static int active = 0, logged_init = 0;
+    static double debt = 0.0;
+    static float max_step = -1.0f;
+    static long log_n = 0, log_catch = 0, log_reset = 0, log_hold = 0, log_clear = 0;
+    static double log_step_sum = 0.0, log_real_sum = 0.0, log_step_max = 0.0, log_debt_max = 0.0;
+    if (!recomps_fps_cine_sync_on()) return;
+    int held = __atomic_exchange_n(&g_cine_held, 0, __ATOMIC_ACQ_REL);
+    int cleared = __atomic_exchange_n(&g_cine_clear_req, 0, __ATOMIC_ACQ_REL);
+    if (!has_elapsed || orig_dyn != 0 || orig_step <= 1.5f) {
+        active = 0;
+        debt = 0.0;
+        return;
+    }
+    if (max_step < 0.0f) {
+        const char *e = getenv("RECOMPS_CINE_SYNC_MAX");
+        max_step = e ? (float)atof(e) : 4.0f;
+        if (max_step < 2.0f) max_step = 2.0f;
+        if (max_step > 6.0f) max_step = 6.0f;
+    }
+    if (!logged_init) {
+        logged_init = 1;
+        printf("cine_sync: active (max_step=%.2f, min_step=%.2f; RECOMPS_CINE_SYNC=0 to disable)\n",
+               (double)max_step, (double)(uncap_on() ? uncap_min() : 1.0f));
+        fflush(stdout);
+    }
+    if (!active || held) {
+        active = 1;
+        debt = 0.0;
+        if (held) log_hold++;
+        return;
+    }
+    if (cleared) {
+        debt = 0.0;
+        log_clear++;
+    }
+    float elapsed = uncap_f(clock_addr + 224ULL);
+    float tps = uncap_f(clock_addr + 220ULL);
+    if (!(tps >= 1.0f && tps <= 240.0f)) tps = 60.0f;
+    if (!(elapsed > 0.0f && elapsed <= 1.0f)) {
+        debt = 0.0;
+        log_reset++;
+        return;
+    }
+    double real_ticks = (double)elapsed * (double)tps;
+    double target = real_ticks + debt;
+    double min_step = uncap_on() ? (double)uncap_min() : 1.0;
+    double step = target;
+    if (step < min_step) step = min_step;
+    if (step > (double)max_step) step = (double)max_step;
+    debt = target - step;
+    if (debt > 90.0) debt = 90.0;
+    if (debt < -4.0) debt = -4.0;
+    float fstep = (float)step;
+    uint32_t bits;
+    memcpy(&bits, &fstep, 4);
+    wr32(clock_addr + 200ULL, bits);
+
+    log_n++;
+    log_step_sum += step;
+    log_real_sum += real_ticks;
+    if (step > log_step_max) log_step_max = step;
+    if (debt > log_debt_max) log_debt_max = debt;
+    if (step > 2.25) log_catch++;
+    if (log_n % 300 == 0) {
+        printf("cine_sync: 300 updates: step avg %.3f max %.3f (real avg %.3f) | catch %ld | max_debt %.1f | holds %ld clears %ld resets %ld\n",
+               log_step_sum / 300.0, log_step_max, log_real_sum / 300.0, log_catch, log_debt_max, log_hold, log_clear, log_reset);
+        fflush(stdout);
+        log_step_sum = 0.0; log_real_sum = 0.0; log_step_max = 0.0; log_debt_max = 0.0;
+        log_catch = 0; log_reset = 0; log_hold = 0; log_clear = 0;
+    }
+}
 '''
 # finding 134: the counters' rules (the design of a dynamic-FPS mod's counters, written again
 # for this game; none of the mod's code). Defined in the clock's file, declared in funcs.h (PROTOS).
@@ -302,7 +396,10 @@ PROTOS = ('extern int recomps_fps_tick;\n'
           'float recomps_fps_lmul(Ctx *c, int slot, uint64_t key, uint64_t field, float a);\n'
           'float recomps_fps_lsum(int slot);\n'
           'void recomps_fps_reload(Ctx *c, int C, int X);\n'
-          'float recomps_fps_smk(Ctx *c, float k, uint64_t key, uint64_t field);\n')
+          'float recomps_fps_smk(Ctx *c, float k, uint64_t key, uint64_t field);\n'
+          'int recomps_fps_cine_sync_on(void);\n'
+          'void recomps_fps_cine_sync_hold(void);\n'
+          'void recomps_fps_cine_sync_clear(void);\n')
 CINE = r'''
 /* [fps_patch.py] finding 129: a cinematic's shots above 60 fps. 0x7100e322e8 moves the shot position (shot i, frame f)
  * by the step; at the end of a shot it holds f at length - k (k = 2 while the game asks for 30 fps) and switches to frame
@@ -310,7 +407,7 @@ CINE = r'''
  * length - k, and the next scene starts one update later. One update is 33 ms at 30 fps and 8 ms at 120: every shot and
  * scene change gained up to 1.5 frames and the pictures ran ahead of the voices. Here the hold lasts k frames of game time
  * (what is left over carries into the next shot): the same as before at 30 fps. RECOMPS_CINE_FIX=0: the game's own (tests). */
-static int cine_fix_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("RECOMPS_CINE_FIX"); v = uncap_on() && (!e || atoi(e)); } return v; }
+static int cine_fix_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("RECOMPS_CINE_FIX"); v = (uncap_on() || recomps_fps_cine_sync_on()) && (!e || atoi(e)); } return v; }
 static struct { uint64_t cur; int32_t shot; float excess, delta; } cine_st[8];     /* per position: the hold so far, the last step */
 static int cine_slot(uint64_t cur, int add) {
     int s;
@@ -347,11 +444,29 @@ static int cine_end_early(Ctx *c) {         /* 0x7100e32758, f at length - k: x2
     if (s < 0 || cine_st[s].shot != (int32_t)rd32(cur)) return 0;
     return (double)cine_st[s].excess + cine_st[s].delta < (double)((int32_t)(uint32_t)c->x[11] - (int32_t)(uint32_t)c->x[10]) - 1e-3;
 }
+static void cine_sync_commit(Ctx *c) {      /* 0x7100e326a4: clear leftover debt when a new scene starts or USM video drives the timeline */
+    static uint64_t last_obj;
+    static int last_nz;
+    if (!recomps_fps_cine_sync_on()) return;
+    uint64_t obj = c->x[19];
+    if (rd32(obj + 24ULL) != 0) { recomps_fps_cine_sync_hold(); last_obj = 0; last_nz = 0; return; }
+    int32_t shot = (int32_t)rd32(obj + 32ULL);
+    float fc = uncap_f(obj + 36ULL);
+    if (obj != last_obj || (shot <= 0 && fc < 0.01f && last_nz)) {
+        recomps_fps_cine_sync_clear();
+        last_obj = obj;
+        last_nz = 0;
+    } else if (shot > 0 || fc >= 0.01f) {
+        last_nz = 1;
+    }
+}
 '''
 CINE_HOOKS = [                              # (label, code put before it); the three functions are in one file
     ('L_7100e3242c: fcmp', 'if (cine_fix_on() && c->v[0].f[0] >= c->v[1].f[0]) { cine_shot_end(c); goto L_7100e3244c; }'),
     ('L_7100e32408: fcmp', 'if (cine_fix_on() && c->v[1].f[0] >= c->v[0].f[0]) cine_last_hold(c);'),
     ('L_7100e327d0: c->x[20] =', 'if (cine_fix_on() && cine_end_early(c)) goto L_7100e32854;'),
+    ('L_7100e325b4: if', 'if (recomps_fps_cine_sync_on() && (((c->x[8] >> 5) & 1) != 0)) recomps_fps_cine_sync_hold();'),
+    ('L_7100e325d0: c->x[8] =', 'if (recomps_fps_cine_sync_on()) recomps_fps_cine_sync_hold();'),
 ]
 SLOWMO = r'''
 /* [fps_patch.py] finding 144: the slow motion of time channel 0 (0x7100b55938) above 60 fps. While it runs, channel 0's
@@ -365,7 +480,17 @@ SLOWMO = r'''
  * loses its stock amount x step / k (k = 2 while the game asks for 30 fps, else 1: the step the game would have), so a
  * slow motion lasts as long as at 30 / 60 fps (it was 2-4 times shorter). RECOMPS_SLOWMO_FIX=0: the game's own; =1: the
  * alignment only. */
-static int slowmo_fix(void) { static int v = -1; if (v < 0) { const char *e = getenv("RECOMPS_SLOWMO_FIX"); v = uncap_on() ? (e ? atoi(e) : 2) : 0; } return v; }
+static int slowmo_fix(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("RECOMPS_SLOWMO_FIX"); v = e ? atoi(e) : 2; }
+    if (!v) return 0;
+    if (uncap_on()) return v;
+    if (recomps_fps_cine_sync_on()) {
+        uint64_t p = rd64(0x71018668e0ULL);
+        if (p && ((rd32(p + 4) >> 5) & 1)) return v;
+    }
+    return 0;
+}
 static void slowmo_timer(Ctx *c) {          /* 0x7100b55978: v2 = what the timer loses this update (rate or 2 x rate) */
     float k = (rd32(rd64(0x71018668e0ULL) + 4) >> 5 & 1) ? 2.0f : 1.0f;     /* bit 37 of the flag word: 30 fps wanted */
     c->v[2].f[0] = c->v[2].f[0] * uncap_f(rd64(0x7101867708ULL) + 200) / k;
@@ -668,12 +793,14 @@ def main():
 
     # the clock: measured step always, floor RECOMPS_UNCAP_MIN, tick after the step is known
     name, ls = lines_of('7100dd1d60')
-    replace_once(ls, 'L_7100dd1d60: {', 'if (uncap_on()) c->x[1] = 1;\nL_7100dd1d60: {')
+    replace_once(ls, 'L_7100dd1d60: {', 'uint32_t cine_orig_dyn = (uint32_t)c->x[1];\nfloat cine_orig_step = c->v[0].f[0];\nint cine_has_elapsed = 0;\nif (uncap_on()) c->x[1] = 1;\nL_7100dd1d60: {')
+    replace_once(ls, 'L_7100dd1d9c: {  uint64_t a = c->x[19] + 224ULL; wrv(a, &c->v[0], 4);  }',
+                 'L_7100dd1d9c: {  uint64_t a = c->x[19] + 224ULL; wrv(a, &c->v[0], 4);  }\ncine_has_elapsed = 1;')
     replace_once(ls, 'L_7100dd1e00: { float t = fnan32((float)1.0);', 'L_7100dd1e00: { float t = fnan32(uncap_on() ? uncap_min() : (float)1.0);')
     replace_once(ls, 'L_7100dd1e14: c->x[8] = (uint32_t)(0U | 0x3f800000ULL);',
                  'L_7100dd1e14: if (uncap_on()) { float m = uncap_min(); uint32_t b; memcpy(&b, &m, 4); c->x[8] = b; } else c->x[8] = (uint32_t)(0U | 0x3f800000ULL);')
     replace_once(ls, 'L_7100dd1e30: {  uint64_t a = c->x[19] + 208ULL; wr64(a, c->x[20]);  }',
-                 'L_7100dd1e30: {  uint64_t a = c->x[19] + 208ULL; wr64(a, c->x[20]);  }\nif (uncap_on()) uncap_tick(uncap_f(c->x[19] + 200));')
+                 'L_7100dd1e30: {  uint64_t a = c->x[19] + 208ULL; wr64(a, c->x[20]);  }\ncine_sync_update(c->x[19], cine_orig_dyn, cine_orig_step, cine_has_elapsed);\nif (uncap_on()) uncap_tick(uncap_f(c->x[19] + 200));')
     clock_file = name
     # the present: interval 0 and the limiter; the 30 fps request: ignored
     name, ls = lines_of('7100ed6ca4')
@@ -685,6 +812,7 @@ def main():
     name, ls = lines_of('7100e322e8')
     for lab, hook in CINE_HOOKS:
         replace_once(ls, lab, hook + '\n' + lab)
+    replace_once(ls, 'L_7100e326a4: {', 'L_7100e326a4: cine_sync_commit(c); {')
     cine_file = name
     # the slow motion of time channel 0 (finding 144): its end lands the event's timeline on the frame grid at any step
     name, ls = lines_of('7100b55938')

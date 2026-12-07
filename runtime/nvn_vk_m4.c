@@ -113,12 +113,33 @@ static int ssrc_of(SSrc *o, const Prog *p, int s) {
     memcpy(o->local, st->local, sizeof o->local); o->smem = st->smem_bytes; o->lmem = st->lmem_bytes;
     return 1;
 }
+static int fs_medp_mode(void) {
+    static int m = -1;
+    if (m < 0) {
+        const char *e = getenv("SSBU_VK_FS_MEDP");
+#ifdef __ANDROID__
+        m = e ? atoi(e) : 3;
+#else
+        m = e ? atoi(e) : 2;
+#endif
+    }
+    return m;
+}
+static uint32_t piperec_magic(void) {
+    int fm = fs_medp_mode();
+    uint32_t off = (fm == 2) ? 0u : ((uint32_t)(fm & 0xff) + 1u) * 0x100u;
+    return 0x31455049u + MX_VK_VERSION + off;
+}
 static uint64_t ssrc_hb(const SSrc *o) {
     uint32_t ver = MX_VK_VERSION;
     uint64_t h = fnv(0xcbf29ce484222325ULL ^ (uint64_t)o->stage, o->code, (size_t)o->code_len);
     if (o->stage == 5) { h = fnv(h, o->local, sizeof o->local); h = fnv(h, &o->smem, 4); h = fnv(h, &o->lmem, 4); }
     if (o->cdata) h = fnv(h ^ o->cdata_size, o->cdata, o->cdata_size);
     if (o->stage == 1 && RS_ON) h = fnv(h, "rs1", 3);      /* track O: the fragment stages of a run with an internal resolution scale are another translation (MxIn.screen_scale); at 1.0 the hash is the one it always was */
+    if (o->stage == 1) {
+        int fm = fs_medp_mode();
+        if (fm != 2) { char tag[16]; snprintf(tag, sizeof tag, "fm%d", fm); h = fnv(h, tag, strlen(tag)); }
+    }
     return fnv(h, &ver, 4);
 }
 static VkShaderModule module_from_spv(uint64_t h) {              /* any thread; NULL when the file is not there */
@@ -1030,7 +1051,7 @@ whole:;
 /* ..\cache\vk\pipes.bin: every pipeline key a draw on this PC ever USED, with its stages named by their variant hashes.
  * Read at start by the workers. A predicted pipeline is written here only when a draw uses it. */
 typedef struct { uint32_t magic, compute; uint64_t vs_h, fs_h; PKey k; } PipeRec;
-#define PIPEREC_MAGIC (0x31455049u + MX_VK_VERSION)
+#define PIPEREC_MAGIC (piperec_magic())
 static void piperec_append(const PKey *k, VStage *vs, VStage *fs, int compute) {
     PipeRec r;
     memset(&r, 0, sizeof r);
@@ -1333,8 +1354,8 @@ static void m4_barrier(LONG64 frame, LONG64 draws) {
     if (on < 0) { const char *e = getenv("SSBU_VK_BARRIER"); on = e ? atoi(e) != 0 : 1; }
     if (!on || !g_pw_nthread) return;
     if (draws > 60) {
-        if (g_pc_dirty - g_pc_dirty_saved >= 16 && frame >= 300 && frame % 900 == 0) {
-            pcache_save_at(1, 0);
+        if (g_pc_dirty - g_pc_dirty_saved >= 64 && frame >= 600 && frame % 1800 == 0) {
+            pcache_save_at(3, 0);
         }
         return;
     }
@@ -1851,7 +1872,7 @@ static void prewarm_start(void) {
     g_pw_t0 = tk();
     for (int i = 0; i < g_pw_nthread; i++) g_pw_thread[i] = CreateThread(NULL, 0, pw_main, NULL, 0, NULL);
     g_m4_on = !(getenv("SSBU_VK_HANDOVER") && !atoi(getenv("SSBU_VK_HANDOVER")));
-    printf("nvn_vk: %d pipelines listed in ../cache/vk/pipes.bin; %d worker threads; programs are handed to them when the game sets their shaders: %s; key prediction: %s\n", g_pw_n, g_pw_nthread,
+    printf("nvn_vk: %d pipelines listed in ../cache/vk/pipes.bin (fs_medp=%d); %d worker threads; programs are handed to them when the game sets their shaders: %s; key prediction: %s\n", g_pw_n, fs_medp_mode(), g_pw_nthread,
            g_m4_on ? "yes" : "no (SSBU_VK_HANDOVER=0)", g_predict ? "blind (SSBU_VK_PREDICT=1)" : g_scan_on ? "look-ahead of every batch" : D.has_eds3 ? "none (SSBU_VK_LOOKAHEAD=0)" : "none (blend state is part of the key on this GPU)");
     prep_start();
 }
@@ -2076,8 +2097,8 @@ static void pcache_write(PcWrite *w) {
     if (w->where == 2) Sleep(300);                 /* the frame that was held behind the driver's lock has been presented by now */
     printf("nvn_vk: pipeline cache %s: %llu KB, %s; vkGetPipelineCacheData %.0f ms (%s), on a thread of priority %d; file written in %.0f ms%s; longest time between two presented frames while the cache was read out: %.0f ms (frame %lld, %s)\n",
            ok ? "saved" : "NOT SAVED (the file could not be written)", (unsigned long long)(w->n >> 10),
-           w->where == 0 ? "on the exit path" : w->where == 1 ? "by the render thread inside a held loading screen" : "BY THE PREPARATION THREAD DURING PLAY (SSBU_VK_PCSAVE=prep: the behaviour before session 12)",
-           (double)w->t_get * 1000.0 / (double)fq.QuadPart, w->one_call ? "one call" : "two calls: size, then data", w->prio, (double)(t1 - t0) * 1000.0 / (double)fq.QuadPart, w->where == 1 ? " by a thread of its own" : "",
+           w->where == 0 ? "on the exit path" : w->where == 1 ? "by the render thread inside a held loading screen" : w->where == 3 ? "asynchronously on a background thread" : "BY THE PREPARATION THREAD DURING PLAY (SSBU_VK_PCSAVE=prep: the behaviour before session 12)",
+           (double)w->t_get * 1000.0 / (double)fq.QuadPart, w->one_call ? "one call" : "two calls: size, then data", w->prio, (double)(t1 - t0) * 1000.0 / (double)fq.QuadPart, (w->where == 1 || w->where == 3) ? " by a thread of its own" : "",
            (double)g_gap_max * 1000.0 / (double)fq.QuadPart, (long long)nvn_front_frame_next(), g_in_fight ? "IN A FIGHT" : "no fight");
     if (ok && w->marker && !g_prep_limited && g_prep_marker[0]) {
         FILE *mf = fopen(g_prep_marker, "wb");
@@ -2087,6 +2108,37 @@ static void pcache_write(PcWrite *w) {
     free(w->data);
 }
 static DWORD WINAPI pcw_main(void *arg) { PcWrite *w = arg; pcache_write(w); free(w); return 0; }
+static DWORD WINAPI pcw_async_main(void *arg) {
+    PcWrite *w = arg;
+#ifdef __ANDROID__
+    prctl(PR_SET_NAME, "B2_PCacheSave", 0, 0, 0);
+    { void display_perf_thread(void); display_perf_thread(); }
+    setpriority(PRIO_PROCESS, 0, 10);
+#endif
+    size_t n = 0;
+    void *data = NULL;
+    int one = 0;
+    LONG64 t0 = tk();
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    if (GetFileAttributesExA(g_pcache_path, GetFileExInfoStandard, &fa) && (fa.nFileSizeLow || fa.nFileSizeHigh)) {
+        n = (size_t)(((uint64_t)fa.nFileSizeHigh << 32) | fa.nFileSizeLow);
+        n += n / 8 + (64u << 20);
+        if ((data = malloc(n)) != NULL) {
+            if (vkGetPipelineCacheData(V.device, g_pcache, &n, data) == VK_SUCCESS) one = 1;
+            else { free(data); data = NULL; }
+        }
+    }
+    if (!data) {
+        n = 0;
+        if (vkGetPipelineCacheData(V.device, g_pcache, &n, NULL) != VK_SUCCESS || !n) { free(w); return 0; }
+        if (!(data = malloc(n))) { free(w); return 0; }
+        if (vkGetPipelineCacheData(V.device, g_pcache, &n, data) != VK_SUCCESS) { free(data); free(w); return 0; }
+    }
+    w->data = data; w->n = n; w->one_call = one; w->prio = GetThreadPriority(GetCurrentThread()); w->t_get = tk() - t0;
+    pcache_write(w);
+    free(w);
+    return 0;
+}
 /* TEST ONLY (with SSBU_VK_PCSAVE=prep): while the preparation thread reads the cache out, this thread (normal priority) makes
  * the library of a stage that already has one, again and again: a hit of the same pipeline cache, what a draw's link or a
  * worker does. Its longest call says whether the driver makes pipeline creation wait behind vkGetPipelineCacheData. */
@@ -2113,13 +2165,22 @@ static DWORD WINAPI pcprobe_main(void *arg) {
     }
     return 0;
 }
-/* where: 0 the exit path, 1 the render thread inside a held loading screen, 2 the preparation thread at once (old behaviour) */
+/* where: 0 the exit path, 1 the render thread inside a held loading screen, 2 the preparation thread at once (old behaviour), 3 fully async (read + write on background thread) */
 static void pcache_save_at(int where, int marker) {
     size_t n = 0;
     VkResult r = VK_INCOMPLETE;
     void *data = NULL;
     int one = 0;
     if (!g_pcache) return;
+    if (g_pcw_thread) {
+        if (where == 0) {
+            WaitForSingleObject(g_pcw_thread, 60000);
+            CloseHandle(g_pcw_thread); g_pcw_thread = NULL;
+        } else {
+            if (WaitForSingleObject(g_pcw_thread, 0) != WAIT_OBJECT_0) return;
+            CloseHandle(g_pcw_thread); g_pcw_thread = NULL;
+        }
+    }
     if (where == 0) {       /* session 14: the exit path rewrote the whole file (0.9 GB: 5-11 s with the window still there) even when nothing was added */
         const char *e = getenv("SSBU_VK_PCSAVE");
         WIN32_FILE_ATTRIBUTE_DATA fa0;
@@ -2133,7 +2194,14 @@ static void pcache_save_at(int where, int marker) {
         printf("nvn_vk: pipeline cache: %lld creations since %s were not in it%s: written at exit\n", (long long)added, g_pc_dirty_saved ? "the last save" : "the start", marker ? " and the preparation's marker is due" : !have_file ? " and there is no file yet" : "");
     }
     g_pc_dirty_saved = g_pc_dirty;
-    if (g_pcw_thread) { WaitForSingleObject(g_pcw_thread, where ? 0 : 60000); if (where && WaitForSingleObject(g_pcw_thread, 0) != WAIT_OBJECT_0) return; CloseHandle(g_pcw_thread); g_pcw_thread = NULL; }
+    if (where == 3) {
+        g_gap_max = 0;
+        PcWrite *w = calloc(1, sizeof *w);
+        if (!w) return;
+        w->marker = marker; w->where = 3;
+        if ((g_pcw_thread = CreateThread(NULL, 0, pcw_async_main, w, 0, NULL)) == NULL) free(w);
+        return;
+    }
     HANDLE probe = NULL, ready = NULL;
     if (where == 2) { ready = CreateEventA(NULL, TRUE, FALSE, NULL); g_pcprobe_stop = 0; probe = CreateThread(NULL, 0, pcprobe_main, ready, 0, NULL); WaitForSingleObject(ready, 3000); }
     g_gap_max = 0;

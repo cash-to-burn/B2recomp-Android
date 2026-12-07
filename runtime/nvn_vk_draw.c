@@ -261,7 +261,7 @@ static VkBuffer vbuf_new(uint64_t size, VkFlags usage, VMem *mem) {
 
 /* ---------------------------------------------------------------- command buffers in flight */
 #define NSLOT 16
-typedef struct { VkCommandBuffer cmd, up; VkFence fence; VkDescriptorPool pool[16]; int npool, ipool, pending, up_rec; uint64_t serial; LONG64 ts_frame; } Slot;      /* up: finding 140, copies submitted before cmd */
+typedef struct { VkCommandBuffer cmd, up; VkFence fence; VkDescriptorPool pool[16]; int npool, ipool, pending, up_rec; uint64_t serial; LONG64 ts_frame; uint64_t ra0, ra1, rb0, rb1; } Slot;      /* up: finding 140, copies submitted before cmd; ra/rb: exact byte intervals used in R.ring */
 typedef struct VTex VTex;
 typedef struct {
     TexPool *tp; SamplerPool *sp;
@@ -277,6 +277,7 @@ static struct {
     VkCommandBuffer cmd;
     /* stream ring */
     VkBuffer ring; VMem ring_mem; uint64_t ring_pos, ring_size; uint32_t gen;
+    uint64_t rp_a0, rp_a1, rp_b0, rp_b1;             /* ring byte intervals allocated before cmd_begin() */
     struct { uint64_t addr, size, off; uint32_t gen; } acache[8192];
     VkBuffer zero; VMem zero_mem;
     VkBuffer cb1_buf; VMem cb1_mem; uint64_t cb1_pos, cb1_size;
@@ -288,7 +289,7 @@ static struct {
     /* pass */
     int in_pass, pass_w, pass_h;
     int pass_rs; float pass_sx, float_unused_pad, pass_sy;           /* track O: the pass draws into scaled images (pass_w, pass_h are the images'; sx, sy = image / game) */
-    uint32_t pend_clear; VkClearColorValue pend_col[8]; VkClearDepthStencilValue pend_ds;
+    uint32_t pend_clear, pend_discard, pass_store_dc; VkClearColorValue pend_col[8]; VkClearDepthStencilValue pend_ds;
     /* NVN state as left by the commands executed so far */
     TexPool *tpool; SamplerPool *spool;
     Prog *prog[6];
@@ -450,11 +451,13 @@ static int g_dump_on;                            /* [Recomps#1] TEST ONLY: SSBU_
 static void dump_pass_end(void);
 static void dump_pass_begin(int w, int h);
 static void dump_tex_op(Tex *s, Tex *d, const char *what);
+static void pass_end_update_discard(void);
 static void pass_end(void) {
     if (R.in_pass) {
         oq_end();
         if (D.has_dyn_render) vkCmdEndRendering(R.cmd); else vkCmdEndRenderPass(R.cmd);
-        R.in_pass = 0; R.pass_tgt_ok = 0; R.pk_dirty = 1;
+        pass_end_update_discard();
+        R.in_pass = 0; R.pass_tgt_ok = 0; R.pass_store_dc = 0; R.pk_dirty = 1;
         if (g_dump_on) dump_pass_end();
     }
 }
@@ -533,8 +536,10 @@ static void slot_wait(Slot *s) {
     oq_land((int)(s - R.slot));                    /* [Recomps#1] counter reports of this command buffer */
     lr_land((int)(s - R.slot));                    /* [Recomps#1] finding 118: texels the game reads on the CPU */
     s->pending = 0;
+    s->ra0 = s->ra1 = s->rb0 = s->rb1 = 0;
     if (s->serial > R.done) { R.done = s->serial; nvn_front_done_moved(); }      /* finding 138: a game thread waiting for this fence goes on */
 }
+static void garbage_collect_ex(int drain);
 static void garbage_collect(void);
 static uint32_t g_tset_gen = 1;                   /* texture descriptor sets live as long as the command buffer whose pools they come from */
 static int g_tset_used, g_tset_list_used, g_bset_used, g_bset_list_used;
@@ -561,6 +566,8 @@ static void cmd_begin(void) {
     R.cur = (R.cur + 1) % NSLOT;
     Slot *s = &R.slot[R.cur];
     slot_wait(s);
+    s->ra0 = R.rp_a0; s->ra1 = R.rp_a1; s->rb0 = R.rp_b0; s->rb1 = R.rp_b1;
+    R.rp_a0 = R.rp_a1 = R.rp_b0 = R.rp_b1 = 0;
     for (int i = 0; i < s->npool; i++) VKC(vkResetDescriptorPool(V.device, s->pool[i], 0));
     s->ipool = 0;
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -626,17 +633,29 @@ static uint64_t cmd_submit(VkSemaphore wait, VkSemaphore signal) {
     if (wait) { sb.waitSemaphoreCount = 1; sb.pWaitSemaphores = &wait; sb.pWaitDstStageMask = &stage; }
     if (signal) { sb.signalSemaphoreCount = 1; sb.pSignalSemaphores = &signal; }
     sb.commandBufferCount = ncb; sb.pCommandBuffers = cbs;
-    present_async_wait();
+    if (!V.has_separate_present_queue) present_async_wait();
     VKC(vkQueueSubmit(V.queue, 1, &sb, s->fence));
     s->pending = 1; s->serial = ++R.serial;
     R.recording = 0; R.cmd = NULL; R.flushes++;
     return R.serial;
 }
-static void cmd_wait_all(void) { present_async_wait(); cmd_submit(NULL, NULL); for (int i = 0; i < NSLOT; i++) slot_wait(&R.slot[i]); R.done = R.serial; nvn_front_done_moved(); }
+static void cmd_wait_all(void) { present_async_wait(); cmd_submit(NULL, NULL); for (int i = 0; i < NSLOT; i++) slot_wait(&R.slot[i]); R.rp_a0 = R.rp_a1 = R.rp_b0 = R.rp_b1 = 0; R.done = R.serial; nvn_front_done_moved(); }
 
 /* ---------------------------------------------------------------- stream ring */
 #define RING_ALIGN 256
 static void cb_ring_wrap(void);
+static int cb_uses_ring(void);
+static void slot_poll(void);
+static LONG64 g_ring_wrap_waits;
+static inline int ring_overlap(uint64_t a0, uint64_t a1, uint64_t b0, uint64_t b1) {
+    return b0 < b1 && a0 < b1 && a1 > b0;
+}
+static inline void ring_track_add(uint64_t *a0, uint64_t *a1, uint64_t *b0, uint64_t *b1, uint64_t off, uint64_t end) {
+    if (*a0 == *a1) { *a0 = off; *a1 = end; }
+    else if (off >= *a1) { *a1 = end; }
+    else if (*b0 == *b1) { *b0 = off; *b1 = end; }
+    else if (off >= *b1) { *b1 = end; }
+}
 static uint16_t g_acache_live[8192];
 static int g_acache_nlive;
 static uint32_t g_acache_live_gen;
@@ -657,10 +676,49 @@ static void acache_invalidate_range(uint64_t addr, uint64_t size) {
 static uint64_t ring_raw(const void *p, uint64_t n) {
     R.ring_pos = (R.ring_pos + RING_ALIGN - 1) & ~(uint64_t)(RING_ALIGN - 1);
     if (n > R.ring_size / 4) vkd_fail("a range of %llu bytes does not fit the stream ring (%llu MB)", (unsigned long long)n, (unsigned long long)(R.ring_size >> 20));
-    if (R.ring_pos + n + 65536 > R.ring_size) { cmd_wait_all(); cb_ring_wrap(); R.ring_pos = 0; R.gen++; g_gen_why[2]++; R.ring_wraps++; }     /* everything that reads the ring has finished */
-    uint64_t off = R.ring_pos;
+    if (R.ring_pos + n + 65536 > R.ring_size) {
+        if (cb_uses_ring()) {
+            cmd_wait_all(); cb_ring_wrap(); R.ring_pos = 0; R.gen++; g_gen_why[2]++; R.ring_wraps++; g_ring_wrap_waits++;
+        } else {
+            R.ring_pos = 0; R.gen++; g_gen_why[2]++; R.ring_wraps++;
+        }
+    }
+    uint64_t off = R.ring_pos, end = off + n;
+    /* Circular safety: drain only if the unsubmitted command buffer itself overlaps [off, end),
+     * or wait solely on any specific in-flight slot whose byte interval overlaps [off, end). */
+    int self_hit = ring_overlap(off, end, R.rp_a0, R.rp_a1) || ring_overlap(off, end, R.rp_b0, R.rp_b1);
+    if (R.recording) {
+        Slot *cs = &R.slot[R.cur];
+        self_hit |= ring_overlap(off, end, cs->ra0, cs->ra1) || ring_overlap(off, end, cs->rb0, cs->rb1);
+    }
+    if (self_hit) {
+        cmd_wait_all();
+        if (cb_uses_ring()) cb_ring_wrap();
+        R.ring_pos = 0; R.gen++; g_gen_why[2]++; R.ring_wraps++; g_ring_wrap_waits++;
+        off = 0; end = n;
+    } else if (n) {
+        int any_hit = 0;
+        for (int i = 0; i < NSLOT; i++) {
+            Slot *s = &R.slot[i];
+            if (s->pending && (ring_overlap(off, end, s->ra0, s->ra1) || ring_overlap(off, end, s->rb0, s->rb1))) { any_hit = 1; break; }
+        }
+        if (any_hit) {
+            slot_poll();
+            for (int i = 0; i < NSLOT; i++) {
+                Slot *s = &R.slot[i];
+                if (s->pending && (ring_overlap(off, end, s->ra0, s->ra1) || ring_overlap(off, end, s->rb0, s->rb1))) {
+                    slot_wait(s);
+                    g_ring_wrap_waits++;
+                }
+            }
+        }
+    }
+    if (n) {
+        if (R.recording) ring_track_add(&R.slot[R.cur].ra0, &R.slot[R.cur].ra1, &R.slot[R.cur].rb0, &R.slot[R.cur].rb1, off, end);
+        else ring_track_add(&R.rp_a0, &R.rp_a1, &R.rp_b0, &R.rp_b1, off, end);
+    }
     if (p) memcpy((uint8_t *)R.ring_mem.map + off, p, (size_t)n);
-    R.ring_pos += n;
+    R.ring_pos = end;
     return off;
 }
 static LONG64 g_rp_asked, g_rp_hits, g_rp_bytes;     /* finding 138: the range cache of ring_put ("nvn_vk_ring:" line) */
@@ -803,7 +861,7 @@ struct VTex {
     uint32_t magic; Tex *t; VkImage img; VMem mem; VkFormat fmt; VkImageLayout layout; VkFlags aspect;
     int w, h, d, levels, layers, samples, expand, decode, is3d, feedback, bpb, bw, bh;
     int rs; float sx, sy;                          /* track O: rs = 1 when the image is scaled from the game's texture, smaller or larger (w, h are the image's; sx, sy = image / game; PR #8) */
-    uint32_t img_type, img_usage, img_flags; uint8_t mutable_on, pend_clear_ds;
+    uint32_t img_type, img_usage, img_flags; uint8_t mutable_on, pend_clear_ds, discard_mask;
     VkClearDepthStencilValue pend_ds;
     VkPipelineStageFlags write_stage, read_stages;
     VkFlags write_access;
@@ -985,9 +1043,10 @@ static void vt_layout(VTex *vt, VkImageLayout to) {
 static void vt_check(VTex *vt) { if (vt->magic != 0x56544558) vkd_fail("an image is used after it was destroyed (texture record %p)", (void *)vt); }
 #define VK11_FB_CAP 1024
 #define VK11_FB_HASH 2048
-typedef struct { int32_t cfmt[8], dfmt; uint32_t fb_mask, clear_mask; uint8_t ncolor, samples; VkRenderPass rp; } Vk11RP;
+#define VK11_RP_CAP 2048
+typedef struct { int32_t cfmt[8], dfmt; uint32_t fb_mask, clear_mask, load_dc_mask, store_dc_mask; uint8_t ncolor, samples; VkRenderPass rp; } Vk11RP;
 typedef struct { VkRenderPass rp; int w, h, nviews; VkImageView views[9]; VkFramebuffer fb; uint64_t serial; } Vk11FB;
-static Vk11RP g_vk11_rp[1024];
+static Vk11RP g_vk11_rp[VK11_RP_CAP];
 static int g_vk11_nrp;
 static SRWLOCK g_vk11_rp_lock;
 static Vk11FB g_vk11_fb[VK11_FB_CAP];
@@ -1041,7 +1100,7 @@ static void vk11_fb_rehash(void) {
     }
     g_vk11_fb_ht_init = 1;
 }
-static VkRenderPass vk11_render_pass_ex(int ncolor, const int32_t *cfmt, int32_t dfmt, int samples, uint32_t fb_mask, uint32_t clear_mask) {
+static VkRenderPass vk11_render_pass_ex(int ncolor, const int32_t *cfmt, int32_t dfmt, int samples, uint32_t fb_mask, uint32_t clear_mask, uint32_t load_dc_mask, uint32_t store_dc_mask) {
     int32_t cf[8] = {0};
     if (ncolor > 8) ncolor = 8;
     if (samples < 1) samples = 1;
@@ -1049,13 +1108,19 @@ static VkRenderPass vk11_render_pass_ex(int ncolor, const int32_t *cfmt, int32_t
     /* Lock-free fast scan: g_vk11_rp entries are append-only (published via g_vk11_nrp). */
     int nrp_snap = __atomic_load_n(&g_vk11_nrp, __ATOMIC_ACQUIRE);
     for (int i = 0; i < nrp_snap; i++) {
-        if (g_vk11_rp[i].ncolor == ncolor && g_vk11_rp[i].dfmt == dfmt && g_vk11_rp[i].samples == samples && g_vk11_rp[i].fb_mask == fb_mask && g_vk11_rp[i].clear_mask == clear_mask && !memcmp(g_vk11_rp[i].cfmt, cf, sizeof cf)) {
+        if (g_vk11_rp[i].ncolor == ncolor && g_vk11_rp[i].dfmt == dfmt && g_vk11_rp[i].samples == samples &&
+            g_vk11_rp[i].fb_mask == fb_mask && g_vk11_rp[i].clear_mask == clear_mask &&
+            g_vk11_rp[i].load_dc_mask == load_dc_mask && g_vk11_rp[i].store_dc_mask == store_dc_mask &&
+            !memcmp(g_vk11_rp[i].cfmt, cf, sizeof cf)) {
             return g_vk11_rp[i].rp;
         }
     }
     AcquireSRWLockExclusive(&g_vk11_rp_lock);
     for (int i = nrp_snap; i < g_vk11_nrp; i++) {
-        if (g_vk11_rp[i].ncolor == ncolor && g_vk11_rp[i].dfmt == dfmt && g_vk11_rp[i].samples == samples && g_vk11_rp[i].fb_mask == fb_mask && g_vk11_rp[i].clear_mask == clear_mask && !memcmp(g_vk11_rp[i].cfmt, cf, sizeof cf)) {
+        if (g_vk11_rp[i].ncolor == ncolor && g_vk11_rp[i].dfmt == dfmt && g_vk11_rp[i].samples == samples &&
+            g_vk11_rp[i].fb_mask == fb_mask && g_vk11_rp[i].clear_mask == clear_mask &&
+            g_vk11_rp[i].load_dc_mask == load_dc_mask && g_vk11_rp[i].store_dc_mask == store_dc_mask &&
+            !memcmp(g_vk11_rp[i].cfmt, cf, sizeof cf)) {
             VkRenderPass rp = g_vk11_rp[i].rp;
             ReleaseSRWLockExclusive(&g_vk11_rp_lock);
             return rp;
@@ -1072,8 +1137,8 @@ static VkRenderPass vk11_render_pass_ex(int ncolor, const int32_t *cfmt, int32_t
             VkImageLayout lay = (fb_mask >> i & 1) ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
             att[na].format = (VkFormat)cf[i];
             att[na].samples = (VkSampleCountFlagBits)samples;
-            att[na].loadOp = (clear_mask >> i & 1) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
-            att[na].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            att[na].loadOp = (clear_mask >> i & 1) ? VK_ATTACHMENT_LOAD_OP_CLEAR : (load_dc_mask >> i & 1) ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD;
+            att[na].storeOp = (store_dc_mask >> i & 1) ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
             att[na].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
             att[na].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
             att[na].initialLayout = lay;
@@ -1090,10 +1155,10 @@ static VkRenderPass vk11_render_pass_ex(int ncolor, const int32_t *cfmt, int32_t
         VkImageLayout lay = (fb_mask >> 8 & 1) ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         att[na].format = (VkFormat)dfmt;
         att[na].samples = (VkSampleCountFlagBits)samples;
-        att[na].loadOp = (clear_mask >> 8 & 1) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
-        att[na].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-        att[na].stencilLoadOp = (clear_mask >> 9 & 1) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
-        att[na].stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
+        att[na].loadOp = (clear_mask >> 8 & 1) ? VK_ATTACHMENT_LOAD_OP_CLEAR : (load_dc_mask >> 8 & 1) ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD;
+        att[na].storeOp = (store_dc_mask >> 8 & 1) ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
+        att[na].stencilLoadOp = (clear_mask >> 9 & 1) ? VK_ATTACHMENT_LOAD_OP_CLEAR : (load_dc_mask >> 9 & 1) ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD;
+        att[na].stencilStoreOp = (store_dc_mask >> 9 & 1) ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
         att[na].initialLayout = lay;
         att[na].finalLayout = lay;
         dref.attachment = na;
@@ -1113,12 +1178,14 @@ static VkRenderPass vk11_render_pass_ex(int ncolor, const int32_t *cfmt, int32_t
     rpi.pSubpasses = &sub;
     VkRenderPass rp = VK_NULL_HANDLE;
     VKC(vkCreateRenderPass(V.device, &rpi, NULL, &rp));
-    if (g_vk11_nrp < 1024) {
+    if (g_vk11_nrp < VK11_RP_CAP) {
         Vk11RP *e = &g_vk11_rp[g_vk11_nrp];
         memcpy(e->cfmt, cf, sizeof cf);
         e->dfmt = dfmt;
         e->fb_mask = fb_mask;
         e->clear_mask = clear_mask;
+        e->load_dc_mask = load_dc_mask;
+        e->store_dc_mask = store_dc_mask;
         e->ncolor = (uint8_t)ncolor;
         e->samples = (uint8_t)samples;
         e->rp = rp;
@@ -1127,7 +1194,7 @@ static VkRenderPass vk11_render_pass_ex(int ncolor, const int32_t *cfmt, int32_t
     ReleaseSRWLockExclusive(&g_vk11_rp_lock);
     return rp;
 }
-static VkRenderPass vk11_render_pass(int ncolor, const int32_t *cfmt, int32_t dfmt, int samples) { return vk11_render_pass_ex(ncolor, cfmt, dfmt, samples, 0, 0); }
+static VkRenderPass vk11_render_pass(int ncolor, const int32_t *cfmt, int32_t dfmt, int samples) { return vk11_render_pass_ex(ncolor, cfmt, dfmt, samples, 0, 0, 0, 0); }
 static VkFramebuffer vk11_framebuffer(VkRenderPass rp, int w, int h, int nviews, const VkImageView *views) {
     if (!g_vk11_fb_ht_init) vk11_fb_rehash();
     uint32_t slot = vk11_fb_key(rp, w, h, nviews, views) & (VK11_FB_HASH - 1);
@@ -1187,11 +1254,18 @@ static void vt_pend_ds_add(VTex *vt) {
     if (g_npend_ds < 16) g_pend_ds_list[g_npend_ds++] = vt;
 }
 static void vt_flush_pend_ds(VTex *vt);
+static LONG64 g_gc_destroyed;
 static void vt_destroy(VTex *vt) {
     g_rsv_gen++;
     vt->pend_clear_ds = 0;
     vt_pend_ds_remove(vt);
-    for (VView *v = vt->views, *n; v; v = n) { n = v->next; vk11_fb_purge(v->view); ptset_purge_view(v->view); vkDestroyImageView(V.device, v->view, NULL); free(v); }
+    for (VView *v = vt->views, *n; v; v = n) {
+        n = v->next;
+        if (v->attach) vk11_fb_purge(v->view);
+        else ptset_purge_view(v->view);
+        vkDestroyImageView(V.device, v->view, NULL);
+        free(v);
+    }
     vkDestroyImage(V.device, vt->img, NULL);
     vmem_free(vt->mem);
     if (vt->prev) vt->prev->next = vt->next; else g_vtex_all = vt->next;
@@ -1199,21 +1273,34 @@ static void vt_destroy(VTex *vt) {
     vt->magic = 0xDEADDEAD; R.images_live--;
     free(vt);
 }
-static void garbage_collect(void) {
+static void garbage_collect_ex(int drain) {
+    static LONG64 gc_fq;
+    if (!gc_fq) { LARGE_INTEGER f; QueryPerformanceFrequency(&f); gc_fq = f.QuadPart; }
     int fn = 0;
     for (int i = 0; i < g_nfb_garbage; i++) if (g_fb_garbage[i].serial <= R.done) vkDestroyFramebuffer(V.device, g_fb_garbage[i].fb, NULL); else g_fb_garbage[fn++] = g_fb_garbage[i];
     g_nfb_garbage = fn;
-    int n = 0;
-    LONG64 t0 = g_ngarbage ? tk() : 0;
-    for (int i = 0; i < g_ngarbage; i++) if (g_garbage[i].serial <= R.done) vt_destroy(g_garbage[i].vt); else g_garbage[n++] = g_garbage[i];
-    if (t0 && g_ngarbage - n >= 50) {              /* session 8: what destroying many images at once costs (the end of a screen) */
-        LARGE_INTEGER fq; QueryPerformanceFrequency(&fq);
-        double ms = (double)(tk() - t0) * 1000.0 / (double)fq.QuadPart;
+    if (!g_ngarbage) return;
+    int max_del = drain ? g_ngarbage : (g_ngarbage > 512 ? 32 : 16);
+    LONG64 budget = drain ? 0 : (gc_fq * (g_ngarbage > 512 ? 15 : 10) / 10000); /* 1.0 ms normal, 1.5 ms backlog */
+    int n = 0, destroyed = 0;
+    LONG64 t0 = tk();
+    for (int i = 0; i < g_ngarbage; i++) {
+        if (g_garbage[i].serial <= R.done && (drain || (destroyed < max_del && (!destroyed || tk() - t0 < budget)))) {
+            vt_destroy(g_garbage[i].vt);
+            destroyed++;
+        } else {
+            g_garbage[n++] = g_garbage[i];
+        }
+    }
+    g_gc_destroyed += destroyed;
+    if (destroyed >= 50) {              /* session 8: what destroying many images at once costs (the end of a screen) */
+        double ms = (double)(tk() - t0) * 1000.0 / (double)gc_fq;
         static int nl;
-        if (ms > 10.0 && nl++ < 40) printf("nvn_vk_tex: frame %lld: %d images destroyed in %.1f ms\n", (long long)nvn_front_frame_next(), g_ngarbage - n, ms);
+        if (ms > 10.0 && nl++ < 40) printf("nvn_vk_tex: frame %lld: %d images destroyed in %.1f ms\n", (long long)nvn_front_frame_next(), destroyed, ms);
     }
     g_ngarbage = n;
 }
+static void garbage_collect(void) { garbage_collect_ex(0); }
 static void vk_drop(int kind, void *host) {
     if (kind != K_TEX) return;
     Tex *t = host;
@@ -1221,10 +1308,11 @@ static void vk_drop(int kind, void *host) {
     VTex *vt = t->vk;
     if (!vt) return;
     vt->pend_clear_ds = 0;
+    vt->discard_mask = 0;
     vt_pend_ds_remove(vt);
     t->vk = NULL;
-    for (int i = 0; i < 8; i++) if (R.col[i].tex == t) { pass_end(); R.pend_clear &= ~(1u << i); R.col[i].tex = NULL; R.pass_tgt_ok = 0; R.pk_dirty = 1; }
-    if (R.depth.tex == t) { pass_end(); R.pend_clear &= ~(3u << 8); R.depth.tex = NULL; R.pass_tgt_ok = 0; R.pk_dirty = 1; }
+    for (int i = 0; i < 8; i++) if (R.col[i].tex == t) { pass_end(); R.pend_clear &= ~(1u << i); R.pend_discard &= ~(1u << i); R.col[i].tex = NULL; R.pass_tgt_ok = 0; R.pk_dirty = 1; }
+    if (R.depth.tex == t) { pass_end(); R.pend_clear &= ~(3u << 8); R.pend_discard &= ~(3u << 8); R.depth.tex = NULL; R.pass_tgt_ok = 0; R.pk_dirty = 1; }
     if (g_ngarbage == g_garbage_cap) { g_garbage_cap = g_garbage_cap ? g_garbage_cap * 2 : 256; g_garbage = realloc(g_garbage, sizeof *g_garbage * (size_t)g_garbage_cap); }
     g_garbage[g_ngarbage].vt = vt; g_garbage[g_ngarbage++].serial = R.serial + 1;       /* the command buffer being recorded may still name it */
 }
@@ -1350,6 +1438,7 @@ static void vt_put(Tex *t, int level, int layer, int w, int h, int d, const void
     uint64_t off = ring_raw(data, size);           /* may submit what was recorded so far */
     free(tmp);
     pass_end(); cmd_begin();
+    vt->discard_mask = 0;
     if (vt->rs) {                                  /* track O: the texture's own memory holds the game's size */
         if (!vt->is3d && (uint32_t)layer < (uint32_t)vt->layers) rs_upload(vt, level, layer, off, row_stride && vt->bpb ? (uint32_t)(row_stride / vt->bpb) : 0, 0, 0, 0, w, h);
         R.upload_bytes += (LONG64)size;
@@ -1514,8 +1603,12 @@ static void tex_ahead(LONG64 frame) {
     if (!on) return;
     Tex *head = nvn_front_tex_first();
     if (head == done_head) return;
-    int fr = fight_recent();
-    LONG64 t0 = tk(), budget = fq * (fr ? 1 : 4) / 1000;
+    /* Use the actual current frame's draw load rather than the 600-frame fight_recent() tail:
+     * loading/transition screens (<= 60 draws) absorb texture bursts aggressively (10 ms, all sizes/formats),
+     * while active gameplay/cutscene frames still pre-upload textures up to 4 MB (including BC7) within a 3 ms budget. */
+    int loading = (R.frame_draws <= 60);
+    int fr = !loading && (g_in_fight != 0);
+    LONG64 t0 = tk(), budget = fq * (loading ? 10 : (fr ? 3 : 5)) / 1000;
     int pending = 0, taken = 0;
     g_ta_inside = 1;
     for (Tex *t = head; t && t != done_head; t = t->all_next) {
@@ -1523,19 +1616,11 @@ static void tex_ahead(LONG64 frame) {
         if (t->ahead_seen < 0) continue;
         if (t->vk || t->dead) { t->ahead_seen = -1; continue; }
         if (!t->ahead_seen) { t->ahead_seen = frame + 1; pending++; continue; }
-        if (frame + 1 - t->ahead_seen < 2) { pending++; continue; }
+        if (frame + 1 - t->ahead_seen < 1) { pending++; continue; }
         if (t->gpu_written || (!t->mem && !t->b.packaged) || t->b.samples > 1 || t->b.width <= 0 || t->b.height <= 0 || !nvn_front_fmt(t->b.format, &f) || f.kind != 4) { t->ahead_seen = -1; continue; }
         if (taken && tk() - t0 > budget) { pending++; continue; }
         if (fr) {
-            /* in and around a fight (a frame of the last 600 had fighters) only what is certainly cheap: at most 512 KB, no
-             * decoding on the CPU, no wrap of the stream ring (a wrap waits for the GPU). Measured without this rule (runs s8b
-             * frame 3549, s8d 4297, s8f 3840: the result screen's textures arriving while the fight ends, in frames without
-             * a dispatch): 15-22 ms after one present and a frame of 34-35 ms. The others wait for a frame far from a fight,
-             * or are made at their use as before. */
-            VTex probe;
-            if (t->data_size > (512u << 10) || R.ring_pos + 2 * (uint64_t)t->data_size + (1u << 20) > R.ring_size) { pending++; continue; }
-            tex_vkfmt(t->b.format, &probe.expand, &probe.decode);
-            if (probe.decode && probe.decode != 3) { pending++; continue; }
+            if (t->data_size > (4u << 20)) { pending++; continue; }
         }
         LONG64 b0 = R.upload_bytes;
         vt_get(t);
@@ -1545,7 +1630,7 @@ static void tex_ahead(LONG64 frame) {
     g_ta_inside = 0;
     LONG64 d = tk() - t0;
     g_ta_tk += d; if (d > g_ta_max_tk) g_ta_max_tk = d;
-    if (d * 1000 > 6 * fq && holdlog_on()) { static int nl; if (nl++ < 100) printf("nvn_vk_tex: frame %lld (%s): %d textures made ahead after the present in %.1f ms\n", (long long)frame, fr ? "in or near a fight" : "far from a fight", taken, (double)d * 1000.0 / (double)fq); }
+    if (d * 1000 > 6 * fq && holdlog_on()) { static int nl; if (nl++ < 100) printf("nvn_vk_tex: frame %lld (%s): %d textures made ahead after the present in %.1f ms\n", (long long)frame, fr ? "in scene" : "loading/idle", taken, (double)d * 1000.0 / (double)fq); }
     if (!pending) done_head = head;
 }
 /* tex_view_obj's rules: the effective view of `t` through `v`. */
@@ -1687,6 +1772,8 @@ static void vt_flush_pend_ds(VTex *vt) {
     if (was_dst) image_barrier(vt->img, vt->aspect, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkImageSubresourceRange sr = {am, 0, 1, 0, 1};
     vkCmdClearDepthStencilImage(R.cmd, vt->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &ds, 1, &sr);
+    if (am & VK_IMAGE_ASPECT_DEPTH_BIT) vt->discard_mask &= ~2u;
+    if (am & VK_IMAGE_ASPECT_STENCIL_BIT) vt->discard_mask &= ~4u;
 }
 static void flush_all_pend_ds(void) {
     while (g_npend_ds > 0) vt_flush_pend_ds(g_pend_ds_list[g_npend_ds - 1]);
@@ -2076,9 +2163,43 @@ static VkImageView target_view(const TargetRef *r, VTex *vt) {
 static void fl_pass(int w, int h, int fmt, int win, int ncol, int depth);      /* nvn_vk_flash.c (session 13) */
 static int g_vk_test;                              /* session 13, TEST ONLY: SSBU_VK_TEST (see the dynamic state) */
 static int pass_begin(void);
+static int g_flushing_clears;
+typedef struct { const uint64_t *handles; int count, idx; } ReplayBatch;
+typedef struct { const uint8_t *data; size_t len, off; const uint8_t *call_blob; int call_i, call_n; } ReplayCur;
+static ReplayBatch g_rbatch;
+static ReplayCur g_rstack[9];
+static int g_rdepth;
+static LONG64 g_tbdr_discard_ops, g_tbdr_load_dc, g_tbdr_store_dc, g_tbdr_splits_saved, g_tbdr_maysplit;
+static int tbdr_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("SSBU_VK_TBDR"); on = !(e && !atoi(e)); }
+    return on;
+}
+static void pass_end_update_discard(void) {
+    for (int i = 0; i < R.ncol; i++) {
+        Tex *t = R.col[i].tex;
+        if (!t || t->dead || !t->vk) continue;
+        VTex *vt = (VTex *)t->vk;
+        if (vt->levels == 1 && vt->layers == 1) {
+            if (R.pass_store_dc >> i & 1) vt->discard_mask |= 1u;
+            else vt->discard_mask &= ~1u;
+        }
+    }
+    if (!g_pass_no_depth && R.depth.tex && !R.depth.tex->dead && R.depth.tex->vk) {
+        VTex *vt = (VTex *)R.depth.tex->vk;
+        if (vt->levels == 1 && vt->layers == 1) {
+            if (R.pass_store_dc >> 8 & 1) vt->discard_mask |= 2u;
+            else vt->discard_mask &= ~2u;
+            if (R.pass_store_dc >> 9 & 1) vt->discard_mask |= 4u;
+            else vt->discard_mask &= ~4u;
+        }
+    }
+}
 static void flush_pending_clears(void) {
     if (!R.pend_clear) return;
+    g_flushing_clears = 1;
     if (!R.in_pass && R.have_targets && !R.render_off && pass_begin()) pass_end();
+    g_flushing_clears = 0;
     R.pend_clear = 0;
 }
 static int target_ref_eq(const TargetRef *a, const TargetRef *b) {
@@ -2118,37 +2239,297 @@ static void target_pass_extent(int *ow, int *oh, int *ors, float *osx, float *os
     }
     *ow = w; *oh = h; *ors = rs; *osx = sx; *osy = sy;
 }
+static int la_tex_ready(Tex *t, int stage) {
+    if (!t || t->dead) return 1;
+    if (R.depth.tex == t) return 0;
+    for (int k = 0; k < R.ncol; k++) if (R.col[k].tex == t) return 0;
+    if (!t->vk || t->checked != nvn_front_serial() || t->dirty) return 0;
+    VTex *vt = (VTex *)t->vk;
+    if (vt->pend_clear_ds) return 0;
+    VkPipelineStageFlags rs_st = (stage == 1) ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : (stage == 0) ? VK_PIPELINE_STAGE_VERTEX_SHADER_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    if (vt->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL || (vt->read_stages & rs_st) != rs_st) return 0;
+    return 1;
+}
+static const Cmd *la_next_cmd(ReplayCur *st, int *psp, int *pbidx, int *hit_limit) {
+    while (*psp > 0) {
+        ReplayCur *f = &st[*psp - 1];
+        if (f->off + sizeof(Cmd) <= f->len) {
+            const Cmd *cm = (const Cmd *)(f->data + f->off);
+            if (cm->size < sizeof(Cmd)) { f->off = f->len; continue; }
+            f->off += cm->size;
+            return cm;
+        }
+        if (f->call_i < f->call_n) {
+            if (*psp >= 18) { *hit_limit = 1; return NULL; }
+            uint64_t h;
+            memcpy(&h, f->call_blob + f->call_i * 8, 8);
+            f->call_i++;
+            size_t sub_len = 0;
+            uint8_t *sub_data = nvn_front_list(h, &sub_len);
+            if (sub_data && sub_len >= sizeof(Cmd)) {
+                st[*psp].data = sub_data; st[*psp].len = sub_len; st[*psp].off = 0;
+                st[*psp].call_blob = NULL; st[*psp].call_i = 0; st[*psp].call_n = 0;
+                (*psp)++;
+            }
+            continue;
+        }
+        (*psp)--;
+        if (*psp == 0 && *pbidx + 1 < g_rbatch.count) {
+            (*pbidx)++;
+            size_t sub_len = 0;
+            uint8_t *sub_data = nvn_front_list(g_rbatch.handles[*pbidx], &sub_len);
+            if (sub_data && sub_len >= sizeof(Cmd)) {
+                st[0].data = sub_data; st[0].len = sub_len; st[0].off = 0;
+                st[0].call_blob = NULL; st[0].call_i = 0; st[0].call_n = 0;
+                *psp = 1;
+            }
+        }
+    }
+    return NULL;
+}
+static void pass_lookahead(int pass_w, int pass_h, int *out_uses_d, int *out_uses_s, uint32_t *out_store_dc, int *out_may_split) {
+    uint64_t ds = R.ds;
+    int uses_d = (ds & 3) != 0, uses_s = (ds & 4) != 0;
+    *out_uses_d = uses_d; *out_uses_s = uses_s; *out_store_dc = 0; *out_may_split = 1;
+    if (!tbdr_on() || g_flushing_clears || g_rdepth <= 0) return;
+
+    ReplayCur st[18];
+    int sp = g_rdepth < 9 ? g_rdepth : 9;
+    for (int i = 0; i < sp; i++) st[i] = g_rstack[i];
+    int bidx = g_rbatch.idx;
+
+    int phase = 0, steps = 0, limit = 2048, hit_limit = 0;
+    int may_split = (cb_uses_ring() && R.ring_pos + (16u << 20) > R.ring_size) ? 1 : 0;
+    int more_draws = 0;
+    uint32_t disc = 0;
+    TexPool *la_tpool = R.tpool;
+    SamplerPool *la_spool = R.spool;
+    int la_have_sc = R.have_scissor, la_sc[4];
+    memcpy(la_sc, R.scissor, sizeof la_sc);
+    int cur_ncol = R.ncol;
+    TargetRef cur_col[8], cur_depth;
+    memcpy(cur_col, R.col, sizeof cur_col);
+    cur_depth = R.depth;
+
+    while (steps < limit) {
+        const Cmd *cm = la_next_cmd(st, &sp, &bidx, &hit_limit);
+        if (!cm) break;
+        steps++;
+        const uint8_t *blob = BLOB(cm);
+        const uint64_t *a = cm->a;
+        switch (cm->op) {
+        case OP_CALL:
+            if (a[0] > 0) {
+                if (sp >= 18) { hit_limit = 1; goto done_la; }
+                st[sp].data = NULL; st[sp].len = 0; st[sp].off = 0;
+                st[sp].call_blob = blob; st[sp].call_i = 0; st[sp].call_n = (int)a[0];
+                sp++;
+            }
+            break;
+        case OP_DEPTHSTENCIL:
+            ds = a[0];
+            break;
+        case OP_SCISSORS:
+            if (a[0] == 0 && a[1] > 0) {
+                memcpy(la_sc, blob, 16);
+                if (la_sc[2] < 0) la_sc[2] = 0;
+                if (la_sc[3] < 0) la_sc[3] = 0;
+                la_have_sc = 1;
+            }
+            break;
+        case OP_TEXPOOL:
+            if (phase == 0) la_tpool = P(a[0]);
+            break;
+        case OP_SMPPOOL:
+            if (phase == 0) la_spool = P(a[0]);
+            break;
+        case OP_TEXTURES:
+            if (phase == 0 && !may_split) {
+                int stage = (int)a[0] % 6, first = (int)a[1], count = (int)a[2];
+                if (stage <= 1) {
+                    for (int i = 0; i < count && first + i < 32; i++) {
+                        uint64_t h; memcpy(&h, blob + i * 8, 8);
+                        if (!h) continue;
+                        Tex *t = NULL; View v; SamplerParams smp;
+                        if (nvn_front_handle(la_tpool, la_spool, h, &t, &v, &smp) & 1) {
+                            if (!la_tex_ready(t, stage)) { may_split = 1; break; }
+                        }
+                    }
+                }
+            }
+            break;
+        case OP_DRAW_ARRAYS:
+        case OP_DRAW_ELEMENTS:
+        case OP_DRAW_INDIRECT:
+        case OP_DRAW_TEXTURE:
+            if (phase != 0) goto done_la;
+            more_draws++;
+            if (ds & 3) uses_d = 1;
+            if (ds & 4) uses_s = 1;
+            disc = 0;
+            break;
+        case OP_DISCARD:
+            if (phase == 0) {
+                if (a[0] == ~0ull) disc |= (3u << 8);
+                else disc |= (1u << ((unsigned)a[0] & 7));
+            } else {
+                if (a[0] == ~0ull) {
+                    if (cur_depth.tex && target_ref_eq(&cur_depth, &R.depth)) disc |= (3u << 8);
+                } else {
+                    unsigned ci = (unsigned)a[0] & 7;
+                    if ((int)ci < cur_ncol && cur_col[ci].tex) {
+                        for (int j = 0; j < R.ncol; j++)
+                            if (R.col[j].tex && target_ref_eq(&cur_col[ci], &R.col[j])) disc |= (1u << j);
+                    }
+                }
+            }
+            break;
+        case OP_CLEARCOLOR: {
+            unsigned ci = (unsigned)a[0] & 7, mask = (unsigned)a[2] & 15;
+            if (phase == 0) {
+                disc &= ~(1u << ci);
+            } else if (!R.pass_rs && mask == 15 && (!la_have_sc || (la_sc[0] == 0 && la_sc[1] == 0 && la_sc[2] >= pass_w && la_sc[3] >= pass_h))) {
+                if ((int)ci < cur_ncol && cur_col[ci].tex) {
+                    for (int j = 0; j < R.ncol; j++)
+                        if (R.col[j].tex && target_ref_eq(&cur_col[ci], &R.col[j])) disc |= (1u << j);
+                }
+            }
+            break;
+        }
+        case OP_CLEARDS:
+            if (phase == 0) {
+                if (a[0] & 1) { uses_d = 1; disc &= ~(1u << 8); }
+                if ((uint32_t)a[2]) { uses_s = 1; disc &= ~(1u << 9); }
+            } else if (!R.pass_rs && cur_depth.tex && target_ref_eq(&cur_depth, &R.depth) &&
+                       (!la_have_sc || (la_sc[0] == 0 && la_sc[1] == 0 && la_sc[2] >= pass_w && la_sc[3] >= pass_h))) {
+                if (a[0] & 1) disc |= (1u << 8);
+                if (((uint32_t)a[2] & 0xff) == 0xff) disc |= (1u << 9);
+            }
+            break;
+        case OP_TARGETS: {
+            const TargetRef *col = (const TargetRef *)blob, *dep = col + 8;
+            int n = (int)a[0] < 8 ? (int)a[0] : 8, n2 = 0, same = 1;
+            for (int i = 0; i < n; i++) if (col[i].tex && !col[i].tex->dead) n2 = i + 1;
+            if (phase == 0) {
+                if (n2 != R.ncol) same = 0;
+                for (int i = 0; i < n2 && same; i++) if (!target_ref_eq(&R.col[i], &col[i])) same = 0;
+                if (same && !target_ref_eq(&R.depth, dep)) same = 0;
+                if (same) break;
+                phase = 1;
+                if (steps + 64 < limit) limit = steps + 64;
+            }
+            memset(cur_col, 0, sizeof cur_col); memset(&cur_depth, 0, sizeof cur_depth);
+            cur_ncol = 0;
+            for (int i = 0; i < n; i++) if (col[i].tex && !col[i].tex->dead) { cur_col[i] = col[i]; cur_ncol = i + 1; }
+            if (dep->tex && !dep->tex->dead) cur_depth = *dep;
+            break;
+        }
+        case OP_COPY_BUF_TEX:
+        case OP_COPY_TEX_BUF:
+        case OP_COPY_TEX_TEX:
+        case OP_DOWNSAMPLE:
+        case OP_DOWNSAMPLE_VIEW:
+        case OP_CLEARTEX:
+        case OP_DISPATCH:
+        case OP_DISPATCH_INDIRECT:
+        case OP_FENCE:
+        case OP_COUNTER_RESET:
+        case OP_COUNTER_REPORT:
+        case OP_RENDER_ENABLE:
+        case OP_EVENT_SIGNAL:
+        case OP_EVENT_WAIT:
+            goto done_la;
+        default:
+            break;
+        }
+    }
+    if (steps >= limit) hit_limit = 1;
+done_la:
+    if (hit_limit) {
+        if (phase == 0) { uses_d = 1; uses_s = 1; }
+        may_split = 1;
+    }
+    if (more_draws > 0 && !may_split) {
+        uint64_t pver = nvn_front_pool_ver();
+        for (int s = 0; s < 2 && !may_split; s++) {
+            for (int u = 0; u < 32; u++) {
+                uint64_t h = R.nvn_tex[s][u];
+                if (!h) continue;
+                TexBindCache *tc = &R.tex_cache[s][u];
+                Tex *t = NULL;
+                int r = 0;
+                if (tc->ver == pver && tc->h == h && tc->tp == R.tpool && tc->sp == R.spool) {
+                    t = tc->t; r = tc->r;
+                } else {
+                    View v; SamplerParams smp;
+                    r = nvn_front_handle(R.tpool, R.spool, h, &t, &v, &smp);
+                }
+                if ((r & 1) && !la_tex_ready(t, s)) { may_split = 1; break; }
+            }
+        }
+    }
+    if (may_split) {
+        if (disc) g_tbdr_maysplit++;
+        disc = 0;
+    }
+    *out_uses_d = uses_d;
+    *out_uses_s = uses_s;
+    *out_store_dc = disc;
+    *out_may_split = may_split;
+}
 static int pass_begin(void) {
     VkRenderingAttachmentInfo ca[8], da, sa;
     VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO};
     int w = 0, h = 0;
     if (R.in_pass) return 1;
     uint32_t cm = R.pend_clear;
+    uint32_t pdm = R.pend_discard;
     R.pend_clear = 0;
+    R.pend_discard = 0;
     if (g_split < 0) { const char *e = getenv("SSBU_VK_SPLIT"); g_split = e ? atoi(e) : VK_SPLIT_DEFAULT; }
-    if (g_split > 0 && R.recording && g_batch_splits < 2 && g_cmd_draws >= (g_batch_splits == 0 ? g_split : g_split * 3) && !present_async_busy()) { cmd_submit(NULL, NULL); g_splits++; g_batch_splits++; }      /* round 16 + early kickstart split: first split at g_split draws (~1 ms) starts GPU early; at most 2 splits/batch to cap mali-cmar-backe overhead */
+    if (g_split > 0 && R.recording && g_batch_splits < 2 && g_cmd_draws >= (g_batch_splits == 0 ? g_split : g_split * 3) && (V.has_separate_present_queue || !present_async_busy())) { cmd_submit(NULL, NULL); g_splits++; g_batch_splits++; }      /* round 16 + early kickstart split: first split at g_split draws (~1 ms) starts GPU early; at most 2 splits/batch to cap mali-cmar-backe overhead */
     cmd_begin();
     R.pass_rs = 0;
+    R.pass_store_dc = 0;
     memset(ca, 0, sizeof ca); memset(&da, 0, sizeof da); memset(&sa, 0, sizeof sa);
+    uint32_t load_dc = 0, store_dc = 0;
+    int pw_est = 0, ph_est = 0, prs_est = 0;
+    float psx_est = 1.0f, psy_est = 1.0f;
+    target_pass_extent(&pw_est, &ph_est, &prs_est, &psx_est, &psy_est);
+    R.pass_rs = prs_est;
+    int la_uses_d = (R.ds & 3) != 0, la_uses_s = (R.ds & 4) != 0, la_may_split = 1;
+    pass_lookahead(pw_est, ph_est, &la_uses_d, &la_uses_s, &store_dc, &la_may_split);
+    R.pass_rs = 0;
     for (int i = 0; i < R.ncol; i++) {
         Tex *t = R.col[i].tex;
         ca[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-        ca[i].loadOp = (cm >> i & 1) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
-        ca[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         ca[i].clearValue.color = R.pend_col[i];
-        if (!t || t->dead) continue;
+        if (!t || t->dead) {
+            ca[i].loadOp = (cm >> i & 1) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+            ca[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            continue;
+        }
         VTex *vt = vt_get(t);
         if (vt->aspect != VK_IMAGE_ASPECT_COLOR_BIT) { nvn_vk_missing("a depth format bound as colour target"); continue; }
         t->gpu_written = 1;
+        if (tbdr_on() && !(cm >> i & 1) && ((pdm >> i & 1) || (vt->levels == 1 && vt->layers == 1 && (vt->discard_mask & 1u)))) {
+            load_dc |= (1u << i);
+            g_tbdr_load_dc++;
+        }
+        ca[i].loadOp = (cm >> i & 1) ? VK_ATTACHMENT_LOAD_OP_CLEAR : (load_dc >> i & 1) ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD;
+        ca[i].storeOp = (store_dc >> i & 1) ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
+        if (store_dc >> i & 1) g_tbdr_store_dc++;
         vt_layout(vt, vt->feedback ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         ca[i].imageView = target_view(&R.col[i], vt); ca[i].imageLayout = vt->layout;
         if (!w) { w = lvl_(vt->w, target_level(&R.col[i])); h = lvl_(vt->h, target_level(&R.col[i])); if (vt->rs) { R.pass_rs = 1; R.pass_sx = vt->sx; R.pass_sy = vt->sy; } }
     }
     g_pass_no_depth = 0;
     if (R.depth.tex && !R.depth.tex->dead) {
-        if (w && !(cm & (3u << 8)) && !(R.ds & 7)) {
+        int ds_needed = la_uses_d || la_uses_s;
+        if (w && !(cm & (3u << 8)) && !ds_needed) {
             g_pass_no_depth = 1;
         } else {
+            if (w && !(cm & (3u << 8)) && !(R.ds & 7) && ds_needed) g_tbdr_splits_saved++;
             VTex *vt = vt_get(R.depth.tex);
             R.depth.tex->gpu_written = 1;
             if (vt->aspect == VK_IMAGE_ASPECT_COLOR_BIT) nvn_vk_missing("a colour format bound as depth target");
@@ -2164,14 +2545,29 @@ static int pass_begin(void) {
                         vt_flush_pend_ds(vt);
                     }
                 }
+                if (tbdr_on()) {
+                    if (!(cm >> 8 & 1) && ((pdm >> 8 & 1) || (vt->levels == 1 && vt->layers == 1 && (vt->discard_mask & 2u)))) {
+                        load_dc |= (1u << 8);
+                        g_tbdr_load_dc++;
+                    }
+                    if (!(cm >> 9 & 1) && ((pdm >> 9 & 1) || (vt->levels == 1 && vt->layers == 1 && (vt->discard_mask & 4u)))) {
+                        load_dc |= (1u << 9);
+                        g_tbdr_load_dc++;
+                    }
+                    /* If stencil enters already discarded and no draw in the pass uses stencil, avoid storing it back to RAM. */
+                    if ((load_dc >> 9 & 1) && !la_uses_s && !la_may_split) store_dc |= (1u << 9);
+                }
+                if (store_dc >> 8 & 1) g_tbdr_store_dc++;
+                if ((store_dc >> 9 & 1) && (vt->aspect & VK_IMAGE_ASPECT_STENCIL_BIT)) g_tbdr_store_dc++;
                 vt_layout(vt, vt->feedback ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
                 da.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-                da.loadOp = (cm >> 8 & 1) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
-                da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                da.loadOp = (cm >> 8 & 1) ? VK_ATTACHMENT_LOAD_OP_CLEAR : (load_dc >> 8 & 1) ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD;
+                da.storeOp = (store_dc >> 8 & 1) ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
                 da.clearValue.depthStencil = R.pend_ds;
                 da.imageView = target_view(&R.depth, vt); da.imageLayout = vt->layout;
                 sa = da;
-                sa.loadOp = (cm >> 9 & 1) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+                sa.loadOp = (cm >> 9 & 1) ? VK_ATTACHMENT_LOAD_OP_CLEAR : (load_dc >> 9 & 1) ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD;
+                sa.storeOp = (store_dc >> 9 & 1) ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
                 if (vt->aspect & VK_IMAGE_ASPECT_DEPTH_BIT) ri.pDepthAttachment = &da;
                 if (vt->aspect & VK_IMAGE_ASPECT_STENCIL_BIT) ri.pStencilAttachment = &sa;
                 if (!w) { w = lvl_(vt->w, target_level(&R.depth)); h = lvl_(vt->h, target_level(&R.depth)); if (vt->rs) { R.pass_rs = 1; R.pass_sx = vt->sx; R.pass_sy = vt->sy; } }
@@ -2179,6 +2575,7 @@ static int pass_begin(void) {
         }
     }
     if (!w) return 0;
+    R.pass_store_dc = store_dc;
     {   /* [Recomps#1] SSBU_VK_PASSLOG=1: every distinct pass layout once (game sizes, image sizes, scaled or not, formats) */
         static int on = -1, n;
         static uint64_t seen[256];
@@ -2232,7 +2629,7 @@ static int pass_begin(void) {
         VkImageView views[9];
         VkClearValue cv[9];
         int nviews = 0;
-        uint32_t fb_mask = 0, rp_cm = 0;
+        uint32_t fb_mask = 0, rp_cm = 0, rp_ldc = 0, rp_sdc = 0;
         memset(&pk, 0, sizeof pk);
         memset(cv, 0, sizeof cv);
         pkey_targets(&pk);
@@ -2240,6 +2637,8 @@ static int pass_begin(void) {
             if (ca[i].imageView) {
                 cv[nviews].color = R.pend_col[i];
                 if (cm >> i & 1) rp_cm |= 1u << i;
+                if (load_dc >> i & 1) rp_ldc |= 1u << i;
+                if (store_dc >> i & 1) rp_sdc |= 1u << i;
                 views[nviews++] = ca[i].imageView;
                 if (ca[i].imageLayout == VK_IMAGE_LAYOUT_GENERAL) fb_mask |= 1u << i;
             } else pk.cfmt[i] = 0;
@@ -2248,11 +2647,16 @@ static int pass_begin(void) {
             cv[nviews].depthStencil = R.pend_ds;
             if (cm >> 8 & 1) rp_cm |= 1u << 8;
             if (cm >> 9 & 1) rp_cm |= 1u << 9;
+            if (load_dc >> 8 & 1) rp_ldc |= 1u << 8;
+            if (load_dc >> 9 & 1) rp_ldc |= 1u << 9;
+            if (store_dc >> 8 & 1) rp_sdc |= 1u << 8;
+            if (store_dc >> 9 & 1) rp_sdc |= 1u << 9;
             views[nviews++] = da.imageView;
             if (da.imageLayout == VK_IMAGE_LAYOUT_GENERAL) fb_mask |= 1u << 8;
         } else pk.dfmt = 0;
-        VkRenderPass rp = vk11_render_pass_ex(R.ncol, pk.cfmt, pk.dfmt, pk.samples, fb_mask, rp_cm);
-        VkFramebuffer fb = vk11_framebuffer(rp, w, h, nviews, views);
+        VkRenderPass rp = vk11_render_pass_ex(R.ncol, pk.cfmt, pk.dfmt, pk.samples, fb_mask, rp_cm, rp_ldc, rp_sdc);
+        VkRenderPass rp_fb = (rp_cm || rp_ldc || rp_sdc) ? vk11_render_pass_ex(R.ncol, pk.cfmt, pk.dfmt, pk.samples, fb_mask, 0, 0, 0) : rp;
+        VkFramebuffer fb = vk11_framebuffer(rp_fb, w, h, nviews, views);
         VkRenderPassBeginInfo rpbi = {VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
         rpbi.renderPass = rp;
         rpbi.framebuffer = fb;
@@ -2892,6 +3296,7 @@ static void cb_land(int midbatch) {                /* the GPU has finished every
     R.gen++; g_gen_why[3]++;                       /* guest memory changed: ranges are streamed again */
 }
 static void cb_ring_wrap(void) { if (g_cb_pending) cb_land(0); else cb_masks(); }      /* after cmd_wait_all: the mask words in the ring are about to be reused */
+static int cb_uses_ring(void) { return g_cb_pending != 0 || g_ncdisp != 0; }
 /* SSBU_VK_CBKEEP: a kept buffer's bytes go to guest memory and the entry is free (see the comment at g_cb_keep). The batch
  * that used it last has finished (it became "kept" only then); its Vulkan buffer is not given out again before the
  * submission that ended that batch has finished (busy). */
@@ -4120,6 +4525,7 @@ static void write_region(Tex *t, const View *vp, const int *r, const void *data,
     uint64_t bw = ((uint64_t)(rowlen ? rowlen : (uint64_t)r[3]) + vt->bw - 1) / vt->bw, bh = ((uint64_t)(rows ? rows : (uint64_t)r[4]) + vt->bh - 1) / vt->bh, size = bw * bh * vt->bpb * (uint64_t)depth;
     uint64_t off = ring_raw(data, size);
     pass_end(); cmd_begin();
+    vt->discard_mask = 0;
     if (vt->rs) { rs_upload(vt, level, layer, off, (uint32_t)rowlen, (uint32_t)rows, r[0], r[1], r[3], r[4]); t->gpu_written = 1; t->uploaded = 1; return; }      /* track O */
     vt_layout(vt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     VkBufferImageCopy c;
@@ -4234,6 +4640,7 @@ static void blit_tex(Tex *s, const View *sv, const int *sr, Tex *d, const View *
     vt_flush_pend_ds(vd);
     VkImageBlit b;
     d->gpu_written = 1;
+    vd->discard_mask = 0;
     if (vs == vd) { nvn_vk_missing("CopyTextureToTexture within one texture"); return; }
     pass_end(); cmd_begin();
     vt_layout(vs, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL); vt_layout(vd, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -4471,7 +4878,34 @@ static void exec(const Cmd *m, int depth) {
         if (g_fastsync_vk && nvn_front_dw_waiters()) slot_poll();
     }
     switch (m->op) {
-    case OP_NOP: case OP_DEBUG: case OP_DISCARD: case OP_CONSDILATE: case OP_SUBPIXEL: break;
+    case OP_NOP: case OP_DEBUG: case OP_CONSDILATE: case OP_SUBPIXEL: break;
+    case OP_DISCARD: {
+        if (!tbdr_on() || !R.have_targets || R.render_off) break;
+        if (a[0] == ~0ull) {
+            if (R.depth.tex && !R.depth.tex->dead) {
+                g_tbdr_discard_ops++;
+                VTex *vt = (VTex *)R.depth.tex->vk;
+                if (!R.in_pass) {
+                    R.pend_clear &= ~(3u << 8);
+                    R.pend_discard |= (3u << 8);
+                    if (vt && vt->pend_clear_ds) { vt->pend_clear_ds = 0; vt_pend_ds_remove(vt); }
+                }
+                if (vt && vt->levels == 1 && vt->layers == 1) vt->discard_mask |= 6u;
+            }
+        } else {
+            unsigned i = (unsigned)a[0] & 7;
+            if ((int)i < R.ncol && R.col[i].tex && !R.col[i].tex->dead) {
+                g_tbdr_discard_ops++;
+                VTex *vt = (VTex *)R.col[i].tex->vk;
+                if (!R.in_pass) {
+                    R.pend_clear &= ~(1u << i);
+                    R.pend_discard |= (1u << i);
+                }
+                if (vt && vt->levels == 1 && vt->layers == 1) vt->discard_mask |= 1u;
+            }
+        }
+        break;
+    }
     case OP_TEXPOOL: R.tpool = P(a[0]); break;
     case OP_SMPPOOL: R.spool = P(a[0]); break;
     case OP_PROGRAM:
@@ -4588,6 +5022,7 @@ static void exec(const Cmd *m, int depth) {
             if (R.in_pass || (R.pend_clear & ~keep_mask)) flush_pending_clears();
         }
         pass_end();
+        R.pend_discard = 0;
         memset(R.col, 0, sizeof R.col); memset(&R.depth, 0, sizeof R.depth);
         R.ncol = 0; R.have_targets = 0;
         for (int i = 0; i < n; i++) if (col[i].tex && !col[i].tex->dead) { R.col[i] = col[i]; R.ncol = i + 1; R.have_targets = 1; }
@@ -4664,12 +5099,15 @@ static void exec(const Cmd *m, int depth) {
             if (!pw || !clear_clip_rect(&sx, &sy, &sw, &sh, pw, ph, prs, psx, psy)) break;
             if (sx == 0 && sy == 0 && sw == pw && sh == ph) {
                 R.pend_clear |= (1u << i);
+                R.pend_discard &= ~(1u << i);
+                if (R.col[i].tex->vk) ((VTex *)R.col[i].tex->vk)->discard_mask &= ~1u;
                 memcpy(&R.pend_col[i], blob, 16);
                 R.frame_clears++; nvn_front_count(2, 1);
                 break;
             }
         }
         if (!pass_begin()) break;
+        if (R.col[i].tex && R.col[i].tex->vk) ((VTex *)R.col[i].tex->vk)->discard_mask &= ~1u;
         if (!clear_clip_rect(&sx, &sy, &sw, &sh, R.pass_w, R.pass_h, R.pass_rs, R.pass_sx, R.pass_sy)) break;
         VkClearAttachment ca;
         VkClearRect cr;
@@ -4696,6 +5134,8 @@ static void exec(const Cmd *m, int depth) {
             target_pass_extent(&pw, &ph, &prs, &psx, &psy);
             if (!pw || !clear_clip_rect(&sx, &sy, &sw, &sh, pw, ph, prs, psx, psy)) break;
             if (full_st && sx == 0 && sy == 0 && sw == pw && sh == ph) {
+                if (am & VK_IMAGE_ASPECT_DEPTH_BIT) { R.pend_discard &= ~(1u << 8); vt->discard_mask &= ~2u; }
+                if (am & VK_IMAGE_ASPECT_STENCIL_BIT) { R.pend_discard &= ~(1u << 9); vt->discard_mask &= ~4u; }
                 if (vt->levels == 1 && vt->layers == 1 && vt->samples == 1 && vt->w == pw && vt->h == ph && g_npend_ds < 16) {
                     if (am & VK_IMAGE_ASPECT_DEPTH_BIT) { vt->pend_clear_ds |= 1u; memcpy(&vt->pend_ds.depth, &a[3], 4); }
                     if (am & VK_IMAGE_ASPECT_STENCIL_BIT) { vt->pend_clear_ds |= 2u; vt->pend_ds.stencil = (uint32_t)a[1]; }
@@ -4713,6 +5153,10 @@ static void exec(const Cmd *m, int depth) {
         }
         if (!pass_begin()) break;
         vt = R.depth.tex->vk;
+        if (vt) {
+            if (am & VK_IMAGE_ASPECT_DEPTH_BIT) vt->discard_mask &= ~2u;
+            if (am & VK_IMAGE_ASPECT_STENCIL_BIT) vt->discard_mask &= ~4u;
+        }
         if (!vt || !clear_clip_rect(&sx, &sy, &sw, &sh, R.pass_w, R.pass_h, R.pass_rs, R.pass_sx, R.pass_sy)) break;
         VkClearAttachment ca;
         VkClearRect cr;
@@ -4814,11 +5258,21 @@ static void exec(const Cmd *m, int depth) {
         VkClearColorValue cv;
         memcpy(&cv, blob + 48, 16);
         vkCmdClearColorImage(R.cmd, vt->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &cv, 1, &sr);
+        vt->discard_mask &= ~1u;
         t->gpu_written = 1; t->uploaded = 1;
         if (g_dump_on) dump_tex_op(NULL, t, "cleartex");
         break;
     }
-    case OP_CALL: for (int i = 0; i < (int)a[0]; i++) { uint64_t h; memcpy(&h, blob + i * 8, 8); if (depth < 8) replay(h, depth + 1); } break;
+    case OP_CALL:
+        for (int i = 0; i < (int)a[0]; i++) {
+            uint64_t h; memcpy(&h, blob + i * 8, 8);
+            if (depth < 8) {
+                g_rstack[depth].call_blob = blob; g_rstack[depth].call_i = i + 1; g_rstack[depth].call_n = (int)a[0];
+                replay(h, depth + 1);
+            }
+        }
+        if (depth < 9) { g_rstack[depth].call_blob = NULL; g_rstack[depth].call_i = 0; g_rstack[depth].call_n = 0; }
+        break;
     default: { static char msg[OP_COUNT][64]; snprintf(msg[m->op % OP_COUNT], 64, "nvnCommandBuffer%s", nvn_front_op_name(m->op)); nvn_vk_missing(msg[m->op % OP_COUNT]); break; }
     }
 }
@@ -4826,12 +5280,20 @@ static void replay(uint64_t handle, int depth) {
     size_t len = 0;
     uint8_t *data = nvn_front_list(handle, &len);
     if (!data) { static int n; n++; if (n <= 10 || !(n & (n - 1))) { int r1_ra_phase(void); printf("nvn_vk: command handle %llx is unknown or expired (%d so far; depth %d, run-ahead phase at the replay %d)\n", (unsigned long long)handle, n, depth, r1_ra_phase()); } return; }
+    int prev_depth = g_rdepth;
+    if (depth < 9) {
+        g_rstack[depth].data = data; g_rstack[depth].len = len; g_rstack[depth].off = 0;
+        g_rstack[depth].call_blob = NULL; g_rstack[depth].call_i = 0; g_rstack[depth].call_n = 0;
+        g_rdepth = depth + 1;
+    }
     for (size_t off = 0; off + sizeof(Cmd) <= len;) {
         const Cmd *m = (const Cmd *)(data + off);
         if (m->size < sizeof(Cmd)) break;
+        if (depth < 9) g_rstack[depth].off = off + m->size;
         exec(m, depth);
         off += m->size;
     }
+    g_rdepth = prev_depth;
 }
 
 /* ---------------------------------------------------------------- the RBackend members */
@@ -4856,7 +5318,9 @@ static void vk_submit(void *arg) {
     R.gen++; g_gen_why[10]++;                      /* guest memory may have changed since the last batch */
     if (g_scan_on) { LONG64 ts = tk(); Scan s; scan_begin(&s); for (int i = 0; i < j->count; i++) scan_list(j->handles[i], 0, &s); g_tm[9] += tk() - ts; }      /* session 4: what this batch will need goes to the workers before it is replayed */
     { void nvn_front_racechk(const uint64_t *handles, int count, int phase); nvn_front_racechk(j->handles, j->count, 1);      /* round 18, TEST (SSBU_RACECHK) */
-      for (int i = 0; i < j->count; i++) replay(j->handles[i], 0);
+      g_rbatch.handles = j->handles; g_rbatch.count = j->count; g_rbatch.idx = 0; g_rdepth = 0;
+      for (int i = 0; i < j->count; i++) { g_rbatch.idx = i; replay(j->handles[i], 0); }
+      g_rbatch.handles = NULL; g_rbatch.count = 0; g_rbatch.idx = 0; g_rdepth = 0;
       nvn_front_racechk(j->handles, j->count, 2); }
     cb_batch_end();
     if (R.recording && g_cmd_draws > 0) cmd_submit(NULL, NULL);
@@ -5928,7 +6392,7 @@ static DWORD WINAPI present_async_main(LPVOID arg) {
         VkPresentInfoKHR pr = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
         pr.waitSemaphoreCount = 1; pr.pWaitSemaphores = &rend;
         pr.swapchainCount = 1; pr.pSwapchains = &sc; pr.pImageIndices = &idx;
-        VkResult r = vkQueuePresentKHR(V.queue, &pr);
+        VkResult r = vkQueuePresentKHR(V.present_queue, &pr);
 #ifdef __ANDROID__
         if (r == VK_SUBOPTIMAL_KHR) r = VK_SUCCESS;
 #endif
@@ -5961,8 +6425,18 @@ static void present_async_wait(void) {
     }
     LONG64 t0 = tk();
     EnterCriticalSection(&g_ap.lock);
-    while (__atomic_load_n(&g_ap.busy, __ATOMIC_ACQUIRE))
-        SleepConditionVariableCS(&g_ap.cv_done, &g_ap.lock, INFINITE);
+    while (__atomic_load_n(&g_ap.busy, __ATOMIC_ACQUIRE)) {
+        if (V.alive && nvn_front_dw_waiters()) {
+            SleepConditionVariableCS(&g_ap.cv_done, &g_ap.lock, 1);
+            if (__atomic_load_n(&g_ap.busy, __ATOMIC_ACQUIRE)) {
+                LeaveCriticalSection(&g_ap.lock);
+                slot_poll();
+                EnterCriticalSection(&g_ap.lock);
+            }
+        } else {
+            SleepConditionVariableCS(&g_ap.cv_done, &g_ap.lock, INFINITE);
+        }
+    }
     if (g_ap.recreate) { g_pend.recreate = 1; g_ap.recreate = 0; }
     LeaveCriticalSection(&g_ap.lock);
     LONG64 dt = tk() - t0;
@@ -6001,7 +6475,7 @@ static void present_flush(void) {
     if (g_pend.sc != V.swapchain || !V.swapchain) return;      /* the swapchain was made again meanwhile: the image went with it */
     VkPresentInfoKHR pr = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     pr.waitSemaphoreCount = 1; pr.pWaitSemaphores = &g_pend.rend; pr.swapchainCount = 1; pr.pSwapchains = &g_pend.sc; pr.pImageIndices = &g_pend.index;
-    VkResult r = vkQueuePresentKHR(V.queue, &pr);
+    VkResult r = vkQueuePresentKHR(V.present_queue, &pr);
 #ifdef __ANDROID__
     if (r == VK_SUBOPTIMAL_KHR) r = VK_SUCCESS;
 #endif
@@ -6078,6 +6552,7 @@ static void vk_present2(void *arg, int progress) {
     static int shot = -2, every, shot_from;
     if (!V.alive) return;
     LONG64 t_present = tk();
+    LONG64 ap_p0 = g_ap_wait_tk;
     LONG64 tp[8] = {0, 0, 0, 0, 0, 0, 0, 0};      /* round 17: the present job timed in parts ("nvn_vk_presentlong:"): after the barrier, before / after the kept present of the last frame, after the acquire, after the blit's submission, after the present call, after the front end's frame end */
     Tex *t = j->win && j->index >= 0 && j->index < j->win->count ? j->win->tex[j->index] : NULL;
     VTex *vt = t && !t->dead ? t->vk : NULL;
@@ -6166,6 +6641,7 @@ swap: ;
     tp[1] = tk();
     present_flush();
     present_async_wait();
+    if (V.alive && nvn_front_dw_waiters()) slot_poll();
     tp[2] = tk();                               /* session 14: a present still kept for its tick goes out before the next one is made */
     if (g_pend.recreate) { g_pend.recreate = 0; cmd_wait_all(); swapchain_destroy(); InterlockedIncrement64(&g_vk_recreated); }
     /* an extra present of a held loading screen: everything submitted so far is waited for first, so that the semaphore pair
@@ -6281,7 +6757,7 @@ swap: ;
             present_async_post(V.swapchain, index, rend, suboptimal, g_in_fight);
             r = VK_SUCCESS;
         } else {
-        r = vkQueuePresentKHR(V.queue, &pr);
+        r = vkQueuePresentKHR(V.present_queue, &pr);
 #ifdef __ANDROID__
         if (r == VK_SUBOPTIMAL_KHR) r = VK_SUCCESS;
 #endif
@@ -6295,7 +6771,10 @@ swap: ;
     g_wd_where = 0;
     if (progress) { g_ovl_presents++; return; }
     tp[5] = tk();
-    g_tm[4] += tp[5] - t_present;
+    {
+        LONG64 pres_dt = tp[5] - t_present, ap_dp = g_ap_wait_tk - ap_p0;
+        g_tm[4] += pres_dt > ap_dp ? pres_dt - ap_dp : 0;
+    }
     nvn_front_frame_end(R.frame_draws, R.frame_skipped, R.frame_clears);
     tp[6] = tk();
     { static LONG64 disp_prev; g_in_fight = (R.dispatches != disp_prev) || (R.frame_draws > 120); disp_prev = R.dispatches; if (g_in_fight) { g_fight_last = frame; if (g_prep_state == 1) g_prep_fight_frames++; } }      /* a frame with compute dispatches (skinning) or gameplay draw count: fighters are on screen */
@@ -6371,6 +6850,23 @@ swap: ;
                (long long)frame - 300, (long long)frame, (double)(g_tm[3] - last[3]) * k, (double)(g_tm[2] - last[2]) * k, (double)(g_tm[8] - last[8]) * k, (double)(g_tm[5] - last[5]) * k, (double)(g_tm[6] - last[6]) * k,
                (double)(g_tm[0] - last[0]) * k, (double)(g_tm[1] - last[1]) * k, (double)(g_tm[7] - last[7]) * k, (double)(g_tm[4] - last[4]) * k, (double)(R.dispatches - last_disp) / 300.0, (double)(R.sets - last_sets) / 300.0, (double)(R.sets_reused - last_reused) / 300.0, (double)(R.flushes - last_flush) / 300.0, (long long)g_pipe_miss,
                (long long)(g_hold_n[0] + g_hold_n[1] + g_hold_n[2] + g_hold_n[3]), (double)(g_hold_tk[0] + g_hold_tk[1] + g_hold_tk[2] + g_hold_tk[3]) * k * 300.0, (double)g_hold_max * k * 300.0);
+        {
+            static LONG64 ldo, lld, lsd, lss, lms;
+            printf("nvn_vk_tbdr: frames %lld..%lld per frame: discard_ops=%.2f load_dont_care=%.2f store_dont_care=%.2f splits_saved=%.2f may_split_blocks=%.2f (rp_cache=%d)\n",
+                   (long long)frame - 300, (long long)frame, (double)(g_tbdr_discard_ops - ldo) / 300.0, (double)(g_tbdr_load_dc - lld) / 300.0,
+                   (double)(g_tbdr_store_dc - lsd) / 300.0, (double)(g_tbdr_splits_saved - lss) / 300.0, (double)(g_tbdr_maysplit - lms) / 300.0, g_vk11_nrp);
+            ldo = g_tbdr_discard_ops; lld = g_tbdr_load_dc; lsd = g_tbdr_store_dc; lss = g_tbdr_splits_saved; lms = g_tbdr_maysplit;
+        }
+        {
+            static LONG64 ltan, ltab, ltatk, lln, lltk, lgcd, lrww;
+            double ms_k = 1000.0 / (double)fq.QuadPart;
+            printf("nvn_vk_texstat: frames %lld..%lld: ahead=%lld (%.1f MB, %.1f ms total) late_at_draw=%lld (%.1f ms total) | gc_destroyed=%lld (pending=%d) | ring_wrap_waits=%lld\n",
+                   (long long)frame - 300, (long long)frame,
+                   (long long)(g_ta_n - ltan), (double)(g_ta_bytes - ltab) / 1048576.0, (double)(g_ta_tk - ltatk) * ms_k,
+                   (long long)(g_late_n - lln), (double)(g_late_tk - lltk) * ms_k,
+                   (long long)(g_gc_destroyed - lgcd), g_ngarbage, (long long)(g_ring_wrap_waits - lrww));
+            ltan = g_ta_n; ltab = g_ta_bytes; ltatk = g_ta_tk; lln = g_late_n; lltk = g_late_tk; lgcd = g_gc_destroyed; lrww = g_ring_wrap_waits;
+        }
         if (g_ptm_on > 0) {
             static LONG64 lpt[12], lpn;
             double d[11];
@@ -6750,7 +7246,7 @@ static void vkd_shutdown(void) {
     pcache_save();
     if (g_pcache) { vkDestroyPipelineCache(V.device, g_pcache, NULL); g_pcache = NULL; }
     for (int i = 0; i < NSLOT; i++) slot_wait(&R.slot[i]);
-    R.done = ~0ull; nvn_front_done_moved(); garbage_collect();
+    R.done = ~0ull; nvn_front_done_moved(); garbage_collect_ex(1);
     while (g_vtex_all) { VTex *vt = g_vtex_all; if (vt->t) vt->t->vk = NULL; vt_destroy(vt); }
     for (int i = 0; i < 1024; i++) for (Pipe *p = g_pipes[i], *n; p; p = n) { n = p->next; vkDestroyPipeline(V.device, p->p, NULL); if (p->p_fast) vkDestroyPipeline(V.device, p->p_fast, NULL); if (!p->libbed) { vkDestroyPipelineLayout(V.device, p->layout, NULL); vkDestroyDescriptorSetLayout(V.device, p->dl[0], NULL); vkDestroyDescriptorSetLayout(V.device, p->dl[1], NULL); } free(p); }
     gpl_destroy();

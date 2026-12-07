@@ -119,9 +119,10 @@ static struct {
     VkDebugUtilsMessengerEXT messenger;
     VkPhysicalDevice gpu;
     VkPhysicalDeviceProperties props;
-    uint32_t family;
+    uint32_t family, present_family;
     VkDevice device;
-    VkQueue queue;
+    VkQueue queue, present_queue;
+    int has_separate_present_queue;
     VkSurfaceKHR surface;
     VkSwapchainKHR swapchain;
     VkSurfaceFormatKHR format;
@@ -242,7 +243,14 @@ static int swapchain_create(void) {
     ci.imageExtent = ext;
     ci.imageArrayLayers = 1;
     ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    uint32_t swap_qfs[2] = {V.family, V.present_family};
+    if (V.has_separate_present_queue && V.present_family != V.family) {
+        ci.imageSharingMode = VK_SHARING_MODE_CONCURRENT;
+        ci.queueFamilyIndexCount = 2;
+        ci.pQueueFamilyIndices = swap_qfs;
+    } else {
+        ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    }
     ci.preTransform = (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
                       ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR : caps.currentTransform;
 #ifdef __ANDROID__
@@ -510,14 +518,44 @@ retry_with_system_driver:
         printf("nvn_vk: the device has no VK_KHR_swapchain\n"); fflush(stdout); ExitProcess(5);
     }
 
-    float prio = 1.0f;
-    VkDeviceQueueCreateInfo qi;
-    memset(&qi, 0, sizeof qi);
-    qi.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO; qi.queueFamilyIndex = V.family; qi.queueCount = 1; qi.pQueuePriorities = &prio;
+    float prio[2] = {1.0f, 1.0f};
+    VkQueueFamilyProperties dev_qf[32];
+    uint32_t dev_nqf = 32;
+    vkGetPhysicalDeviceQueueFamilyProperties(V.gpu, &dev_nqf, dev_qf);
+    uint32_t main_qcount = V.family < dev_nqf ? dev_qf[V.family].queueCount : 1;
+    int allow_sep_pq = !(getenv("SSBU_VK_PRESENT_QUEUE") && !atoi(getenv("SSBU_VK_PRESENT_QUEUE")));
+    VkDeviceQueueCreateInfo qi[2];
+    uint32_t nqi = 1;
+    memset(qi, 0, sizeof qi);
+    qi[0].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    qi[0].queueFamilyIndex = V.family;
+    qi[0].queueCount = 1;
+    qi[0].pQueuePriorities = prio;
+    V.present_family = V.family;
+    V.has_separate_present_queue = 0;
+    if (allow_sep_pq && main_qcount >= 2) {
+        qi[0].queueCount = 2;
+        V.has_separate_present_queue = 1;
+    } else if (allow_sep_pq) {
+        for (uint32_t k = 0; k < dev_nqf; k++) {
+            VkBool32 can = VK_FALSE;
+            if (k == V.family || !dev_qf[k].queueCount) continue;
+            if (vkGetPhysicalDeviceSurfaceSupportKHR(V.gpu, k, V.surface, &can) == VK_SUCCESS && can) {
+                qi[1].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+                qi[1].queueFamilyIndex = k;
+                qi[1].queueCount = 1;
+                qi[1].pQueuePriorities = prio;
+                nqi = 2;
+                V.present_family = k;
+                V.has_separate_present_queue = 1;
+                break;
+            }
+        }
+    }
     const char *dev_exts[1] = {"VK_KHR_swapchain"};
     VkDeviceCreateInfo di;
     memset(&di, 0, sizeof di);
-    di.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO; di.queueCreateInfoCount = 1; di.pQueueCreateInfos = &qi; di.enabledExtensionCount = 1; di.ppEnabledExtensionNames = dev_exts;
+    di.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO; di.queueCreateInfoCount = nqi; di.pQueueCreateInfos = qi; di.enabledExtensionCount = 1; di.ppEnabledExtensionNames = dev_exts;
     vkd_device_info(&di, dext, ndext);                    /* the extensions and features the drawing part uses */
     r = vkCreateDevice(V.gpu, &di, NULL, &V.device);
     if (r != VK_SUCCESS) {
@@ -527,6 +565,14 @@ retry_with_system_driver:
         vk_fatal("vkCreateDevice", r);
     }
     vkGetDeviceQueue(V.device, V.family, 0, &V.queue);
+    if (V.has_separate_present_queue) {
+        vkGetDeviceQueue(V.device, V.present_family, V.present_family == V.family ? 1 : 0, &V.present_queue);
+    } else {
+        V.present_queue = V.queue;
+    }
+    printf("nvn_vk: queue family %u has %u queue(s); present_queue=%s (family %u)\n",
+           (unsigned)V.family, (unsigned)main_qcount,
+           V.has_separate_present_queue ? "dedicated" : "shared", (unsigned)V.present_family);
 
     /* surface format: 8-bit BGRA / RGBA UNORM, sRGB colour space (the window texture's values are shown as they are, as the OpenGL blit does) */
     VkSurfaceFormatKHR fmts[64];
@@ -683,7 +729,7 @@ static void present_colour(const float rgba[4]) {
     memset(&pr, 0, sizeof pr);
     pr.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
     pr.waitSemaphoreCount = 1; pr.pWaitSemaphores = &V.rendered; pr.swapchainCount = 1; pr.pSwapchains = &V.swapchain; pr.pImageIndices = &index;
-    r = vkQueuePresentKHR(V.queue, &pr);
+    r = vkQueuePresentKHR(V.present_queue, &pr);
 #ifdef __ANDROID__
     if (r == VK_SUBOPTIMAL_KHR) r = VK_SUCCESS;
 #endif

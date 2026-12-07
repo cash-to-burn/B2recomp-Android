@@ -299,7 +299,11 @@ static int fs_opt_pass(Mx *e, char **decl_out, char **exit_out, int *out_medp) {
     static int mode = -1;
     if (mode < 0) {
         const char *ev = getenv("SSBU_VK_FS_MEDP");
+#ifdef __ANDROID__
+        mode = ev ? atoi(ev) : 3; /* 2 = highp SSA + DCE, 3 = safe mediump (Android default), 1 = aggressive mediump, 0 = off */
+#else
         mode = ev ? atoi(ev) : 2; /* 2 = highp SSA + DCE, 3 = safe mediump, 1 = aggressive mediump, 0 = off */
+#endif
     }
     if (!mode) return 0;
     if (e->in->target != 1 || e->in->stage != MX_FRAGMENT) return 0;
