@@ -24,6 +24,9 @@ recompiled directly into `libgame.so` inside the APK, you **must compile `B2reco
 this source tree using **your own extracted Bayonetta 2 v1.2 (update v131072) dump** (plain ExeFS and RomFS files;
 encrypted `.nsp`/`.xci`/`.nca` packages are refused).
 
+**See [BUILDING.md — Building for Android (`arm64-v8a`)](BUILDING.md#building-for-android-arm64-v8a) for the complete
+prerequisites, dependency setup, build commands, and tuning reference.**
+
 ## Android port (`arm64-v8a`)
 
 Targets **Android 10+ (API 29+)** on **64-bit ARM (`arm64-v8a`)** devices with **Vulkan 1.1+**.
@@ -33,7 +36,7 @@ Targets **Android 10+ (API 29+)** on **64-bit ARM (`arm64-v8a`)** devices with *
 | Device / GPU | Status |
 |---|---|
 | **ARM Mali (Vulkan 1.1)** | Playable (tested on mid-range Mali hardware): ~28–45 fps gameplay at `1.00x` (720p) / up to ~57 fps at `0.50x` (360p); 26–30 fps sustained in heavy cutscenes at `0.50x` with exact A/V lip-sync (`0` shader holds once cached) |
-| **Snapdragon (Adreno + Mesa Turnip)** | Implemented (untested on hardware yet): stock Qualcomm Vulkan drivers and custom Mesa Turnip `.zip` / `.adpkg` / `.so` drivers via bundled `libadrenotools` (native BC1–BC7 + Vulkan 1.3 paths on Turnip) |
+| **Snapdragon (Adreno + Mesa Turnip)** | **Supported** (community testing welcome): stock Qualcomm Vulkan drivers and custom Mesa Turnip `.zip` / `.adpkg` / `.so` drivers via bundled `libadrenotools` (native BC1–BC7 + Vulkan 1.3 paths on Turnip) |
 
 Expect bugs on untested devices and later chapters.
 
@@ -56,8 +59,11 @@ Expect bugs on untested devices and later chapters.
 
 ### Quick build steps (Linux host)
 
-Full prerequisites, dependency paths, and tuning flags are in
-**[BUILDING.md — Building for Android (`arm64-v8a`)](BUILDING.md#building-for-android-arm64-v8a)**:
+> **Full guide:** See **[BUILDING.md — Building for Android (`arm64-v8a`)](BUILDING.md#building-for-android-arm64-v8a)**
+> for all required Linux host prerequisites (`android-ndk`, `android-sdk`, `SDL3-src`, `glslang-src`, `Vulkan-Headers`,
+> and optional `libadrenotools-src`), detailed step-by-step build and install instructions, and the complete Android
+> tuning & kill-switch environment variable table (`SSBU_VK_FS_MEDP`, `SSBU_VK_VS_OPT`, `SSBU_VK_SPLIT`,
+> `SSBU_VK_BC2ASTC`, `SSBU_VK_GPL`, `RECOMPS_CINE_SYNC`, etc.).
 
 ```sh
 # 1. Prepare your Bayonetta 2 v1.2 (v131072) dump and lift to C (see BUILDING.md)
